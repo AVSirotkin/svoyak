@@ -26,6 +26,15 @@
     <a class="btn btn-outline-secondary btn-sm" href="/packages">Библиотека пакетов</a>
 </div>
 
+{% if room_locked %}
+<div class="alert alert-warning py-2 small">
+    <strong>Турнир закрыт.</strong> Страница открыта только для просмотра:
+    раскладку, номиналы и связи тем изменить нельзя, сервер отклонит правку.
+    Править можно администратору через «изменить задним числом» или после
+    снятия закрытия в админке.
+</div>
+{% endif %}
+
 {% if free_seating %}
 <div class="alert alert-light border py-2 small">
     Свободная посадка: сетки боёв нет, бои идут по порядку. Нумерация здесь — та же,

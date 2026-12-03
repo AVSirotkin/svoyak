@@ -8,6 +8,27 @@
 </head>
 <body>
 
+{% if read_only %}
+<style>
+    .readonly-banner {
+        position: sticky;
+        top: 0;
+        z-index: 70;
+        background: #fff3cd;
+        color: #664d03;
+        border-bottom: 1px solid #ffe69c;
+        padding: 8px 12px;
+        font-size: 14px;
+    }
+</style>
+<div class="readonly-banner" role="status">
+    <strong>Турнир закрыт.</strong>
+    Пульт открыт только для просмотра: результаты, протоколы и план изменить
+    нельзя, сервер отклонит любую правку. Чтобы что-то поправить, снимите
+    закрытие в админке.
+</div>
+{% endif %}
+
 <div id="offline-banner" class="offline-banner is-ok">
     <span id="offline-banner-text">Синхронизация включена</span>
     <button id="offline-retry" class="btn btn-sm" onclick="Offline.retry()"

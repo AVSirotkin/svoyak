@@ -275,6 +275,10 @@ def room_access_required(view=None, allow_finished=False):
                     return function(*args, **kwargs)
                 return redirect("/login?next=" + request.path)
             if not can_manage_room(roomid, user):
+                # Закрытый турнир постороннему показывает витрину, а не отказ:
+                # так было и раньше, когда пульт уводил на /view.
+                if allow_finished and roomid is not None and room_is_finished(roomid):
+                    return redirect(f"/view/{roomid}", code=302)
                 abort(403)
             return function(*args, **kwargs)
 
@@ -367,6 +371,49 @@ def can_manage_room(roomid, user=None):
     if row is None:
         return True
     return row["ownerid"] is None or row["ownerid"] == user["userid"]
+
+
+# ---------------------------------------------------------------
+# Закрытый турнир: смотреть можно, менять нельзя
+# ---------------------------------------------------------------
+LOCKED_METHODS = ("POST", "PUT", "PATCH", "DELETE")
+# Администраторские ручки и сверка старых боёв живут отдельно: им можно.
+LOCKED_ALLOWED_PATHS = ("/api/admin/", "/api/legacy/")
+LOCKED_ALLOWED_ENDPOINTS = ("AdminUnfinishRoom",)
+
+
+@app.before_request
+def block_finished_room_changes():
+    """Завершённый турнир — витрина: любая правка отклоняется.
+
+    Пульт закрытого турнира открывается только для просмотра, и полагаться
+    на то, что человек не нажмёт кнопку, нельзя: отказ стоит здесь, на
+    сервере, для всех изменяющих запросов с номером комнаты.
+    """
+    if request.method not in LOCKED_METHODS:
+        return None
+    if request.path.startswith(LOCKED_ALLOWED_PATHS):
+        return None
+    if request.endpoint in LOCKED_ALLOWED_ENDPOINTS:
+        return None
+    roomid = (request.view_args or {}).get("roomid")
+    if roomid is None:
+        return None
+    try:
+        if not room_is_finished(roomid):
+            return None
+    except sqlite3.Error:
+        return None
+    payload = request.get_json(silent=True) or {}
+    # Правка истории сыгранного боя остаётся за администратором: для этого он
+    # и открывает страницу плана, а сама ручка проверит права ещё раз.
+    if isinstance(payload, dict) and payload.get("backfill") and is_admin():
+        return None
+    message = "Турнир закрыт: изменения недоступны"
+    if request.path.startswith("/api/") or request.is_json:
+        return json.dumps({"status": "error", "locked": True, "message": message},
+                          ensure_ascii=False), 409
+    return redirect(request.referrer or f"/view/{roomid}")
 
 
 # ---------------------------------------------------------------
@@ -1710,6 +1757,7 @@ def PublicPlanPage(roomid):
         "view_plan.html", roomid=roomid, overview=overview, plan=plan, seed=seed,
         stages=plan_view(plan), tables_view=tables_view, venue=venue,
         winner=plan.winner(),
+        manage_access=can_manage_room(roomid),
         title=f"Турнир {roomid}",
     )
 
@@ -2227,6 +2275,7 @@ def PlanQuestionsPage(roomid):
         package_layouts=package_layouts, package_presets=package_presets,
         extra=extra, spread_from=spread_from,
         theme_use=theme_use, can_backfill=is_admin(),
+    room_locked=room_is_finished(roomid),
         title=f"Вопросы турнира {roomid}",
     )
 
@@ -3908,7 +3957,11 @@ def SvoyakNewMainPage(roomid):
     print(roomstate)
     if roomstate is None:
         return redirect(f"/init/{roomid}", code=302)
-    if roomstate["finished"]:
+    # Закрытый турнир больше не уводит на витрину: тот, кто ведёт комнату,
+    # открывает пульт как есть, но только для просмотра. Чужому — витрина.
+    read_only = bool(roomstate["finished"])
+    if read_only and not can_manage_room(roomid, current_user()):
+        conn.close()
         return redirect(f"/view/{roomid}", code=302)
 
     all_players = conn.execute('SELECT playerid, name FROM players ORDER BY name').fetchall()
@@ -3933,7 +3986,8 @@ def SvoyakNewMainPage(roomid):
 
     return render_template("FullRoom.html", roomid = roomid, Players = all_players,
                            gameindex = gameindex, rules = rules,
-                           plan_battle = plan_battle, free_seating = free_seating)
+                           plan_battle = plan_battle, free_seating = free_seating,
+                           read_only = read_only)
 
 
 @app.route('/api/room/<int:roomid>/layouts', subdomain="svoyak", methods=["GET"])
@@ -4047,7 +4101,7 @@ def SvoyakViewPage(roomid):
     all_players_stats = conn.execute('SELECT playerid, name, COUNT(position) as games, sum(position) as position, sum(score) as score, sum(points) as points FROM results WHERE roomid == '+str(roomid)+' AND gamenumber <= '+ str(rules["parameters"]["basic_game_number"]) +' GROUP BY playerid, name ORDER BY points DESC').fetchall()
     
     all_places = pd.Series([r["points"] for r in all_players_stats]).rank(ascending=False).to_list()
-    return render_template("view_new.html", roomid = roomid, PlayersStat = all_players_stats, places = all_places, rules = rules)
+    return render_template("view_new.html", roomid = roomid, PlayersStat = all_players_stats, places = all_places, rules = rules, manage_access = can_manage_room(roomid))
 
 @app.route('/viewbrackets/<int:roomid>', subdomain = "svoyak")
 def SvoyakViewBracketsPage(roomid):

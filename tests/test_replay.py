@@ -15,6 +15,7 @@ import tempfile
 import unittest
 import unittest.mock
 import uuid
+from itertools import count as _count
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -34,6 +35,7 @@ import package_library  # noqa: E402
 site.app.subdomain_matching = True
 site.DB_PATH = WORK_DB
 BASE = 'http://svoyak.localhost'
+ROOM_IDS = _count(15000)
 
 
 def db():
@@ -91,7 +93,9 @@ class ReplayBase(unittest.TestCase):
         return client
 
     def new_room(self, ownerid):
-        roomid = 9800 + int(uuid.uuid4().hex[:3], 16)
+        # Номер должен быть новый: при совпадении с прошлым тестом комната
+        # унаследует чужие результаты и план — тест упадёт через раз.
+        roomid = next(ROOM_IDS)
         conn = db()
         conn.execute(
             "INSERT OR REPLACE INTO activerooms (roomid, date, venueid, finished, ownerid) "
@@ -654,6 +658,82 @@ class PlayedBattleTests(ReplayBase):
         # План на бой 3 составлен, но бой не играли.
         self.assign(3, [0, 1, 2, 3, 4, 5])
         self.assertEqual(self.theme_ids(3, "plan"), [])
+
+
+class ClosedRoomViewTests(ReplayBase):
+    """Закрытый турнир открывается для просмотра, но правки отклоняются."""
+
+    def close_room(self):
+        conn = db()
+        try:
+            conn.execute("UPDATE activerooms SET finished = 1 WHERE roomid = ?",
+                         (self.room,))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_console_opens_read_only(self):
+        self.close_room()
+        page = self.holder.get(BASE + '/room/%d' % self.room)
+        self.assertEqual(page.status_code, 200, page.get_data(as_text=True))
+        text = page.get_data(as_text=True)
+        self.assertIn('Турнир закрыт', text)
+        self.assertIn('только для просмотра', text)
+        # Это сам пульт, а не витрина: ведущий видит бои и раскладку.
+        self.assertIn('id="syncModeSelect"', text)
+
+    def test_stranger_goes_to_public_view(self):
+        self.close_room()
+        page = self.other.get(BASE + '/room/%d' % self.room)
+        self.assertEqual(page.status_code, 302)
+        self.assertIn('/view/%d' % self.room, page.headers['Location'])
+
+    def test_changes_are_refused(self):
+        self.close_room()
+        response = self.holder.post(
+            BASE + '/gameresult/%d' % self.room,
+            json={'roomid': self.room, 'gameindex': 1,
+                  'scores': {'0': 100}, 'detailed': None})
+        self.assertEqual(response.status_code, 409, response.get_data(as_text=True))
+        data = json.loads(response.get_data(as_text=True))
+        self.assertTrue(data['locked'])
+        conn = db()
+        try:
+            games = conn.execute(
+                "SELECT COUNT(*) FROM results WHERE roomid = ?",
+                (self.room,)).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(games, 0)
+
+    def test_plan_changes_are_refused(self):
+        self.close_room()
+        response = self.holder.post(
+            BASE + '/api/plan/%d/battle' % self.room,
+            json={'gameindex': 1, 'packageid': self.packageid})
+        self.assertEqual(response.status_code, 409, response.get_data(as_text=True))
+        # Просмотру это не мешает: план турнира открывается как обычно.
+        page = self.holder.get(BASE + '/plan/%d/questions' % self.room)
+        self.assertEqual(page.status_code, 200, page.get_data(as_text=True))
+        self.assertIn('Турнир закрыт', page.get_data(as_text=True))
+
+    def test_admin_backfill_still_works(self):
+        self.play(1, ['Аня', 'Боря'], [0, 1, 2, 3, 4, 5])
+        self.close_room()
+        conn = db()
+        try:
+            conn.execute("UPDATE users SET role = 'администратор' WHERE userid = ?",
+                         (self.holder.userid,))
+            conn.commit()
+        finally:
+            conn.close()
+        response = self.holder.post(
+            BASE + '/api/plan/%d/questions' % self.room,
+            json={'gameindex': 1,
+                  'items': [{'libraryid': self.libraryid, 'position': position}
+                            for position in (6, 7, 8, 9, 10, 11)],
+                  'force': True, 'ack_heard': True, 'backfill': True})
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
 
 
 if __name__ == '__main__':
