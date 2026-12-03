@@ -4407,13 +4407,14 @@ def AdminLegacyPage():
 @api_admin_required
 def LegacySuggestApi():
     """Комнаты со старыми боями: какой пакет подходит и на какие позиции."""
+    room = request.args.get("room", type=int)
     conn = get_db_connection()
     try:
         theme_identity.ensure_theme_tables(conn)
         # Сверка читает связи тем: догоняем всё, что появилось после старта.
         theme_identity.backfill(conn)
         conn.commit()
-        rooms = legacy_matches.suggest(conn)
+        rooms = legacy_matches.suggest(conn, room=room)
     finally:
         conn.close()
     return app.response_class(json.dumps({"rooms": rooms}, ensure_ascii=False),

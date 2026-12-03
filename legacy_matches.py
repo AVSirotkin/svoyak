@@ -73,24 +73,23 @@ def _played(conn):
 
 
 def _linked(conn):
-    """Сколько тем журнала уже закрыто связями.
+    """Что уже связано: идентификаторы тем по боям.
 
-    Возвращает {(комната, бой): {название темы: сколько раз}}. Считать
+    Возвращает {(комната, бой): [themeid, …]} в порядке позиций боя. Считать
     «бой связан» по одному факту наличия связей нельзя: связей может быть
     меньше, чем тем в записи боя, и тогда страница сверки молча теряла бой.
     """
     try:
         rows = list(conn.execute(
-            "SELECT bt.roomid, bt.gameindex, t.title FROM battle_themes bt "
-            "LEFT JOIN themes t ON t.themeid = bt.themeid"))
+            "SELECT roomid, gameindex, themeid, MIN(position) AS first "
+            "FROM battle_themes GROUP BY roomid, gameindex, themeid "
+            "ORDER BY roomid, CAST(gameindex AS INTEGER), first"))
     except sqlite3.Error:
         return {}
     linked = {}
     for row in rows:
-        key = (row[0], str(row[1]))
-        counts = linked.setdefault(key, {})
-        title = lib.theme_title_key(row[2] or "")
-        counts[title] = counts.get(title, 0) + 1
+        key = (row["roomid"], str(row["gameindex"]))
+        linked.setdefault(key, []).append(row["themeid"])
     return linked
 
 
@@ -190,7 +189,8 @@ def _assign_with_primary(titles, by_package, primary):
                 seen.add(pair)
                 options.append({"libraryid": place["libraryid"],
                                 "package": place["package"],
-                                "position": place["position"]})
+                                "position": place["position"],
+                                "themeid": place["themeid"]})
         if len(options) < 2:
             continue
         options.sort(key=lambda option: (option["libraryid"], option["position"]))
@@ -213,37 +213,76 @@ def _assign_with_primary(titles, by_package, primary):
     }
 
 
-def suggest(conn, include_linked=False):
+def suggest(conn, include_linked=False, room=None):
     """Комнаты, где есть несыгранные связи: по боям — пакет и позиции.
 
     Уже связанные бои и бои без результата не предлагаем. Бой, которому не
     нашлось пакета, остаётся в списке с пустыми позициями: так видно, каким
     комнатам нужен пакет.
+
+    room — показать одну комнату целиком, вместе со связанными боями: так
+    можно перепроверить уже «исправленную» комнату и переписать неверную
+    привязку.
     """
     index = library_index(conn)
+    by_place = {}
+    for places in index.values():
+        for place in places:
+            by_place[(place["libraryid"], place["position"])] = place["themeid"]
     layouts = lib.legacy_layouts(conn)
     played = _played(conn)
     linked = _linked(conn)
+    keys_by_id = {}
+    try:
+        for row in conn.execute("SELECT themeid, title_key FROM themes"):
+            keys_by_id[row["themeid"]] = row["title_key"]
+    except sqlite3.Error:
+        keys_by_id = {}
+    if room is not None:
+        include_linked = True
     rooms = {}
     for (roomid, gameindex), game in layouts.items():
+        if room is not None and roomid != room:
+            continue
         place = (roomid, gameindex)
         if place not in played:
             continue
         titles = [title for title in game.get("titles") or [] if title.strip()]
         if not titles:
             continue
-        covered = dict(linked.get((roomid, str(gameindex))) or {})
+        entry = linked.get((roomid, str(gameindex))) or []
+        # Сверяем по идентификаторам тем, а не по названию: у темы могло
+        # смениться название, а связь при этом верная.
+        covered = list(entry)
         unlinked = []
         for title in titles:
             key = lib.theme_title_key(title)
-            if covered.get(key):
-                covered[key] -= 1
-            else:
+            candidates = {place["themeid"] for place in index.get(key) or []}
+            found = None
+            for number, themeid in enumerate(covered):
+                if themeid in candidates:
+                    found = number
+                    break
+            if found is None:
                 unlinked.append(title)
-        # Бой считается исправленным, только когда связаны все его темы.
+            else:
+                covered.pop(found)
         if not include_linked and not unlinked:
             continue
         best = _assign(titles, index)
+        # Текущая связь может указывать на тему, которой уже нет в библиотеке
+        # (пакет переехал в новую ревизию). Тогда подставлять предлагаемую
+        # позицию нельзя: это молча переписало бы связь.
+        reachable = set()
+        for chosen_place in best["items"]:
+            themeid = by_place.get(
+                (chosen_place["libraryid"], chosen_place["position"]))
+            if themeid is not None:
+                reachable.add(themeid)
+        for choice in best["choices"]:
+            for option in choice["options"]:
+                reachable.add(option["themeid"])
+        stray = [themeid for themeid in entry if themeid not in reachable]
         item = {
             "gameindex": gameindex,
             "titles": titles,
@@ -257,6 +296,8 @@ def suggest(conn, include_linked=False):
             "ready": best["ready"],
             "linked": len(titles) - len(unlinked),
             "unlinked": unlinked,
+            "themeids": list(entry),
+            "stray": stray,
         }
         rooms.setdefault(roomid, []).append(item)
     result = []
@@ -266,19 +307,61 @@ def suggest(conn, include_linked=False):
         found = sum(len(item["titles"]) - len(item["missing"]) for item in battles)
         packages = sorted({part["libraryid"] for item in battles
                            for part in item["parts"]})
+        used = {}
+        for battle in battles:
+            for themeid in battle.get("themeids") or []:
+                used.setdefault(themeid, []).append(battle["gameindex"])
+        # В подсказке выбора видно, в каком ещё бою стоит эта же тема: так
+        # проще заметить, что в двух боях выбрана одна из одноимённых.
+        for battle in battles:
+            for choice in battle.get("choices") or []:
+                for option in choice["options"]:
+                    places = [number for number in used.get(option.get("themeid")) or []
+                              if number != battle["gameindex"]]
+                    option["battles"] = places
         result.append({
             "roomid": roomid,
             "battles": battles,
             "packages": packages,
             "coverage": round(found / float(total or 1), 3),
             "ready": any(item["ready"] for item in battles),
+            "repeats": _repeats(battles, index, keys_by_id),
         })
+    return result
+
+
+def _repeats(battles, index, keys_by_id):
+    """Темы, привязанные к нескольким боям и имеющие одноимённого двойника.
+
+    Так выглядит промах с одноимёнными темами: в двух боях стоит один и тот
+    же themeid, а его двойник из пакета не сыгран ни разу. Повтор без
+    двойника — обычная переигровка, о ней не сообщаем.
+    """
+    places = {}
+    for battle in battles:
+        for position, themeid in enumerate(battle.get("themeids") or []):
+            if themeid is None:
+                continue
+            title = (battle["titles"][position]
+                     if position < len(battle["titles"]) else "")
+            places.setdefault(themeid, {"themeid": themeid, "title": title,
+                                        "battles": []})
+            places[themeid]["battles"].append(battle["gameindex"])
+    result = []
+    for themeid, entry in places.items():
+        if len(entry["battles"]) < 2:
+            continue
+        key = keys_by_id.get(themeid)
+        twins = {place["themeid"] for place in index.get(key) or []}
+        if len(twins) < 2:
+            continue
+        result.append(entry)
     return result
 
 
 def room_suggestion(conn, roomid, include_linked=False):
     """Предложение по одной комнате: то же, что в общем списке."""
-    for room in suggest(conn, include_linked=include_linked):
+    for room in suggest(conn, include_linked=include_linked, room=roomid):
         if room["roomid"] == roomid:
             return room
     return None
@@ -331,9 +414,12 @@ def confirm(conn, roomid, battles):
                     "тема «%s» не стоит на позиции %s в пакете %s"
                     % (title, place, libraryid))
             resolved.append(found)
+        # Решение администратора главнее: связи боя, поставленные планом или
+        # протоколом, заменяем целиком, иначе один и тот же бой считался бы
+        # прочитанным дважды.
         conn.execute(
-            "DELETE FROM battle_themes WHERE roomid = ? AND gameindex = ? AND source = ?",
-            (roomid, gameindex, SOURCE))
+            "DELETE FROM battle_themes WHERE roomid = ? AND gameindex = ?",
+            (roomid, gameindex))
         for position, place in enumerate(resolved):
             conn.execute(
                 "INSERT OR REPLACE INTO battle_themes "

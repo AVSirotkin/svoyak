@@ -18,8 +18,22 @@
         библиотеке на разных позициях, предлагаем связать. Бой мог собирать из
         нескольких пакетов: тогда у него будет несколько частей, по одной на
         пакет. Подтверждение записывает связи в порядке боя: темы начинают
-        считаться прочитанными.
+        считаться прочитанными. Комнату можно открыть по номеру, даже если она
+        уже связана: подставляются записанные связи, и их можно переписать.
     </div>
+</div>
+
+<div class="d-flex align-items-center gap-2 mb-3 flex-wrap">
+    <label class="text-muted small mb-0" for="legacyRoomQuery">Проверить комнату:</label>
+    <input id="legacyRoomQuery" class="form-control form-control-sm" type="number"
+           min="1" style="width: 9rem" placeholder="номер">
+    <button id="legacyRoomButton" class="btn btn-sm btn-outline-secondary"
+            type="button">Открыть</button>
+    <button id="legacyAllButton" class="btn btn-sm btn-link"
+            type="button">показать неисправленные</button>
+    <span class="text-muted small">
+        Связанная комната тоже открывается — чтобы переписать неверную привязку.
+    </span>
 </div>
 
 <div id="legacySummary" class="mb-3 text-muted small">Загрузка…</div>
@@ -40,7 +54,11 @@ function legacyPercent(value) {
 }
 
 function legacyBattles(room) {
-    return (room.battles || []).filter(function (item) { return item.ready; });
+    return (room.battles || []).filter(function (item) {
+        // Связь, которой нет в библиотеке, подтверждать нельзя: сначала нужно
+        // выбрать тему заново.
+        return item.ready && !(item.stray && item.stray.length);
+    });
 }
 
 function renderRoom(room) {
@@ -69,6 +87,17 @@ function renderRoom(room) {
     head.appendChild(badges);
     card.appendChild(head);
 
+    if (room.repeats && room.repeats.length) {
+        const repeatBox = legacyNode('div', 'alert alert-warning py-2 small mb-0');
+        repeatBox.appendChild(legacyNode('div', '',
+            'Одна и та же тема стоит в нескольких боях — проверьте позиции:'));
+        room.repeats.forEach(function (repeat) {
+            repeatBox.appendChild(legacyNode('div', 'legacy-positions',
+                '«' + repeat.title + '»: бои ' + repeat.battles.join(', ')));
+        });
+        card.appendChild(repeatBox);
+    }
+
     const body = legacyNode('div', 'table-responsive');
     const table = legacyNode('table', 'table table-sm table-hover mb-0');
     const thead = legacyNode('thead');
@@ -82,6 +111,22 @@ function renderRoom(room) {
     const tbody = legacyNode('tbody');
     room.battles.forEach(function (item) {
         item.items = item.items || [];
+        // Бой уже связан: показываем не предложенные позиции, а записанные
+        // связи, чтобы их можно было поправить, а не переписать вслепую.
+        (item.themeids || []).forEach(function (themeid, index) {
+            if (themeid === null || themeid === undefined) return;
+            const choice = (item.choices || []).find(function (entry) {
+                return entry.index === index;
+            });
+            if (!choice) return;
+            const option = choice.options.find(function (candidate) {
+                return candidate.themeid === themeid;
+            });
+            if (option) {
+                item.items[index] = {libraryid: option.libraryid,
+                                     position: option.position};
+            }
+        });
         const row = legacyNode('tr');
         row.appendChild(legacyNode('td', 'legacy-num', item.gameindex));
         const packages = legacyNode('td');
@@ -114,9 +159,19 @@ function renderRoom(room) {
         }
         row.appendChild(themes);
         const status = legacyNode('td');
-        status.appendChild(legacyNode('span', item.ready
-            ? 'badge bg-success' : 'badge bg-warning text-dark',
-            item.ready ? 'можно связать' : 'нужен пакет'));
+        const fullyLinked = item.linked && item.linked === item.titles.length;
+        status.appendChild(legacyNode('span', item.stray && item.stray.length
+            ? 'badge bg-danger'
+            : (fullyLinked ? 'badge bg-info text-dark'
+                : (item.ready ? 'badge bg-success' : 'badge bg-warning text-dark')),
+            item.stray && item.stray.length ? 'связь вне библиотеки'
+                : (fullyLinked ? 'связано'
+                    : (item.ready ? 'можно связать' : 'нужен пакет'))));
+        if (item.stray && item.stray.length) {
+            status.appendChild(legacyNode('div', 'legacy-positions',
+                'темы нет в библиотеке: ' + item.stray.join(', ')
+                + ' — выберите заново'));
+        }
         // Связи уже есть, но покрывают не весь бой: видно, чего не хватает.
         if (item.linked && item.linked < item.titles.length) {
             status.appendChild(legacyNode('div', 'legacy-positions',
@@ -138,14 +193,17 @@ function renderRoom(room) {
                 const select = document.createElement('select');
                 select.className = 'form-select form-select-sm';
                 select.style.width = 'auto';
+                const picked = (item.items || [])[choice.index];
                 choice.options.forEach(function (option) {
                     const node = document.createElement('option');
                     node.value = option.libraryid + ':' + option.position;
                     node.textContent = (option.package
                             || ('пакет ' + option.libraryid))
-                        + ' · позиция ' + option.position;
-                    if (option.libraryid === choice.selected_libraryid
-                            && option.position === choice.selected_position) {
+                        + ' · позиция ' + option.position
+                        + (option.battles && option.battles.length
+                            ? ' · уже в бою ' + option.battles.join(', ') : '');
+                    if (picked && option.libraryid === picked.libraryid
+                            && option.position === picked.position) {
                         node.selected = true;
                     }
                     select.appendChild(node);
@@ -174,13 +232,14 @@ function renderRoom(room) {
     return card;
 }
 
-async function loadLegacy() {
+async function loadLegacy(roomid) {
     const summary = document.getElementById('legacySummary');
     const rooms = document.getElementById('legacyRooms');
     summary.textContent = 'Загрузка…';
     rooms.textContent = '';
     try {
-        const response = await fetch('/api/legacy/suggest');
+        const query = roomid ? '?room=' + encodeURIComponent(roomid) : '';
+        const response = await fetch('/api/legacy/suggest' + query);
         const data = await response.json();
         if (!response.ok) throw new Error(data.message || ('HTTP ' + response.status));
         const list = data.rooms || [];
@@ -190,8 +249,19 @@ async function loadLegacy() {
         const ready = list.reduce(function (sum, room) {
             return sum + legacyBattles(room).length;
         }, 0);
-        summary.textContent = 'Комнат: ' + list.length + ', боёв: ' + total
-            + ', готовы к подтверждению: ' + ready + '.';
+        if (roomid) {
+            summary.textContent = list.length
+                ? 'Комната ' + roomid + ': боёв ' + total + ', связано тем: '
+                    + list[0].battles.reduce(function (sum, item) {
+                        return sum + (item.linked || 0);
+                    }, 0) + ' из ' + list[0].battles.reduce(function (sum, item) {
+                        return sum + item.titles.length;
+                    }, 0) + '.'
+                : 'У комнаты ' + roomid + ' нет сыгранных старых боёв.';
+        } else {
+            summary.textContent = 'Комнат: ' + list.length + ', боёв: ' + total
+                + ', готовы к подтверждению: ' + ready + '.';
+        }
         if (!list.length) {
             rooms.appendChild(legacyNode('div', 'text-muted',
                 'Несвязанных старых боёв нет.'));
@@ -202,6 +272,25 @@ async function loadLegacy() {
         summary.textContent = 'Не удалось загрузить: ' + (error.message || error);
     }
 }
+
+function openLegacyRoom() {
+    const input = document.getElementById('legacyRoomQuery');
+    const roomid = parseInt(input.value, 10);
+    if (!roomid || roomid < 1) {
+        input.focus();
+        return;
+    }
+    loadLegacy(roomid);
+}
+
+document.getElementById('legacyRoomButton').onclick = openLegacyRoom;
+document.getElementById('legacyAllButton').onclick = function () {
+    document.getElementById('legacyRoomQuery').value = '';
+    loadLegacy();
+};
+document.getElementById('legacyRoomQuery').addEventListener('keydown', function (event) {
+    if (event.key === 'Enter') openLegacyRoom();
+});
 
 async function confirmRoom(room, button) {
     const battles = legacyBattles(room).map(function (item) {
@@ -218,7 +307,7 @@ async function confirmRoom(room, button) {
         });
         const data = await response.json();
         if (!response.ok) throw new Error(data.message || ('HTTP ' + response.status));
-        await loadLegacy();
+        await loadLegacy(room.roomid);
     } catch (error) {
         button.disabled = false;
         button.textContent = 'Подтвердить готовые';

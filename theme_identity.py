@@ -455,6 +455,17 @@ def record_battle_themes(conn, roomid, gameindex, source, themes, stats=None):
         # Черновик плана или открытый протокол: связей быть не должно.
         _clear_battle_themes(conn, roomid, gameindex)
         return stats
+    if source != "legacy":
+        # Бой уже размечен вручную на странице сверки старых боёв: эта
+        # разметка главнее, второй набор связей не дописываем.
+        try:
+            manual = conn.execute(
+                "SELECT 1 FROM battle_themes WHERE roomid = ? AND gameindex = ? "
+                "AND source = 'legacy' LIMIT 1", (roomid, gameindex)).fetchone()
+        except sqlite3.Error:
+            manual = None
+        if manual is not None:
+            return stats
     themes = [theme for theme in themes or [] if isinstance(theme, dict)]
     conn.execute(
         "DELETE FROM battle_themes WHERE roomid = ? AND gameindex = ? AND source = ?",
