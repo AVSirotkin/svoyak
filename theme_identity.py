@@ -82,6 +82,36 @@ def ensure_theme_tables(conn):
         " kind TEXT NOT NULL DEFAULT 'title',"
         " note TEXT,"
         " created_at TEXT DEFAULT CURRENT_TIMESTAMP)",
+        # Индекс вопросов: производное от theme_versions, пересобирается
+        # из JSON. Тексты остаются в payload — индекс только для поиска.
+        "CREATE TABLE IF NOT EXISTS question_index ("
+        " questionid INTEGER PRIMARY KEY AUTOINCREMENT,"
+        " themeid INTEGER NOT NULL,"
+        " version INTEGER NOT NULL,"
+        " position INTEGER NOT NULL,"
+        " value INTEGER,"
+        " form TEXT,"
+        " text TEXT NOT NULL DEFAULT '',"
+        " answer TEXT,"
+        " additional TEXT,"
+        " comment TEXT,"
+        " source TEXT,"
+        " key TEXT NOT NULL DEFAULT '',"
+        " words INTEGER NOT NULL DEFAULT 0,"
+        " chars INTEGER NOT NULL DEFAULT 0,"
+        " UNIQUE(themeid, version, position))",
+        "CREATE INDEX IF NOT EXISTS idx_question_index_theme "
+        "ON question_index(themeid, version)",
+        "CREATE VIRTUAL TABLE IF NOT EXISTS question_fts USING fts5("
+        " text, answer, comment, source, tokenize='unicode61')",
+        "CREATE VIEW IF NOT EXISTS theme_stats AS "
+        "SELECT t.themeid, t.title, "
+        " (SELECT COUNT(*) FROM question_index q WHERE q.themeid = t.themeid) AS questions, "
+        " (SELECT COUNT(*) FROM package_themes p WHERE p.themeid = t.themeid) AS packages, "
+        " (SELECT COUNT(*) FROM battle_themes b WHERE b.themeid = t.themeid) AS links, "
+        " (SELECT COUNT(DISTINCT b.roomid || ':' || b.gameindex) FROM battle_themes b "
+        "  WHERE b.themeid = t.themeid) AS plays "
+        "FROM themes t WHERE t.merged_into IS NULL",
     )
     for statement in statements:
         conn.execute(statement)
@@ -224,6 +254,7 @@ def _add_version(conn, themeid, signature, title, payload):
         "INSERT INTO theme_versions (themeid, version, signature, title, payload) "
         "VALUES (?, ?, ?, ?, ?)", (themeid, version, signature, title, payload)
     )
+    index_version(conn, themeid, version, payload)
     return version
 
 
@@ -236,7 +267,106 @@ def _create_theme(conn, themeid, title, title_key, signature, payload):
         "INSERT INTO theme_versions (themeid, version, signature, title, payload) "
         "VALUES (?, 1, ?, ?, ?)", (themeid, signature, title or "", payload)
     )
+    index_version(conn, themeid, 1, payload)
     return themeid
+
+
+def _question_row(question):
+    """Строка индекса из вопроса темы."""
+    text = str(question.get("text") or "").strip()
+    key = lib.normalize_text(text)
+    return {
+        "value": question.get("value"),
+        "form": str(question.get("form") or "").strip(),
+        "text": text,
+        "answer": str(question.get("answer") or "").strip(),
+        "additional": str(question.get("additional") or "").strip(),
+        "comment": str(question.get("comment") or "").strip(),
+        "source": str(question.get("source") or "").strip(),
+        "key": key,
+        "words": len(key.split()),
+        "chars": len(text),
+    }
+
+
+def index_version(conn, themeid, version, payload):
+    """Кладёт вопросы версии темы в индекс. Идемпотентно; возвращает число строк."""
+    data = payload if isinstance(payload, dict) else lib.load_json(payload)
+    if not isinstance(data, dict):
+        data = {}
+    if not has_table(conn, "question_index"):
+        ensure_theme_tables(conn)
+    conn.execute(
+        "DELETE FROM question_fts WHERE rowid IN ("
+        " SELECT questionid FROM question_index WHERE themeid = ? AND version = ?)",
+        (themeid, version))
+    conn.execute(
+        "DELETE FROM question_index WHERE themeid = ? AND version = ?", (themeid, version))
+    count = 0
+    for position, question in enumerate(data.get("questions") or []):
+        if not isinstance(question, dict):
+            continue
+        row = _question_row(question)
+        cursor = conn.execute(
+            "INSERT INTO question_index (themeid, version, position, value, form, text,"
+            " answer, additional, comment, source, key, words, chars)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (themeid, version, position, row["value"], row["form"], row["text"],
+             row["answer"], row["additional"], row["comment"], row["source"],
+             row["key"], row["words"], row["chars"]))
+        conn.execute(
+            "INSERT INTO question_fts (rowid, text, answer, comment, source)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (cursor.lastrowid, row["text"], row["answer"], row["comment"], row["source"]))
+        count += 1
+    return count
+
+
+def rebuild_questions(conn, force=False):
+    """Пересобирает индекс вопросов из версий тем. Возвращает число вопросов."""
+    ensure_theme_tables(conn)
+    try:
+        indexed = conn.execute(
+            "SELECT COUNT(DISTINCT themeid || ':' || version) FROM question_index"
+        ).fetchone()[0]
+        versions = conn.execute("SELECT COUNT(*) FROM theme_versions").fetchone()[0]
+    except sqlite3.Error:
+        indexed, versions = 0, 0
+    if not force and indexed == versions:
+        return 0
+    conn.execute("DELETE FROM question_index")
+    conn.execute("DELETE FROM question_fts")
+    total = 0
+    for row in conn.execute("SELECT themeid, version, payload FROM theme_versions"):
+        total += index_version(conn, row["themeid"], row["version"], row["payload"])
+    return total
+
+
+def search_questions(conn, query, limit=20):
+    """Поиск по вопросам: текст, ответ, комментарий, источник.
+
+    Ищем только по действующим версиям тем: у правленых тем в индексе
+    лежит и старая версия, но показывать её как отдельный вопрос не нужно.
+    """
+    ensure_theme_tables(conn)
+    query = (query or "").strip()
+    if not query:
+        return []
+    match = " ".join('"%s"' % part.replace('"', '""') for part in query.split())
+    try:
+        rows = conn.execute(
+            "SELECT q.questionid, q.themeid, q.value, q.form, q.text, q.answer,"
+            "       q.source, t.title"
+            " FROM question_fts f"
+            " JOIN question_index q ON q.questionid = f.rowid"
+            " JOIN themes t ON t.themeid = q.themeid"
+            " WHERE question_fts MATCH ?"
+            "   AND q.version = (SELECT MAX(v.version) FROM question_index v"
+            "                    WHERE v.themeid = q.themeid)"
+            " ORDER BY rank LIMIT ?", (match, limit)).fetchall()
+    except sqlite3.Error:
+        return []
+    return [dict(row) for row in rows]
 
 
 def current_version(conn, themeid):
@@ -379,6 +509,9 @@ def backfill(conn):
     pruned = prune_unplayed(conn)
     if pruned:
         stats["pruned"] = pruned
+    questions = rebuild_questions(conn)
+    if questions:
+        stats["questions"] = questions
     return stats
 
 
@@ -489,6 +622,11 @@ def report(conn):
         "SELECT COUNT(*) FROM (SELECT title_key FROM themes WHERE merged_into IS NULL "
         "GROUP BY title_key HAVING COUNT(*) > 1)"
     ).fetchone()[0]
+    try:
+        questions = conn.execute("SELECT COUNT(*) FROM question_index").fetchone()[0]
+    except sqlite3.Error:
+        questions = 0
     return {"themes": int(titles), "versions": int(versions), "links": int(links),
             "battles": int(battle_links), "aliases": int(aliases),
-            "merged": int(merged), "namesakes": int(namesakes)}
+            "merged": int(merged), "namesakes": int(namesakes),
+            "questions": int(questions)}

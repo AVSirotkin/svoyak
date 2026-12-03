@@ -214,5 +214,70 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(theme_identity.report(self.conn)["battles"], 0)
 
 
+class QuestionIndexTests(unittest.TestCase):
+    """Индекс вопросов: производное от версий тем, пересобирается из JSON."""
+
+    def setUp(self):
+        self.conn = make_db()
+
+    def tearDown(self):
+        self.conn.close()
+
+    def test_questions_are_indexed_from_package(self):
+        theme_identity.record_package_themes(
+            self.conn, 1, 1, package(theme("Реки", QUESTIONS)))
+        rows = self.conn.execute(
+            "SELECT themeid, version, position, value, text, words FROM question_index "
+            "ORDER BY position").fetchall()
+        self.assertEqual(len(rows), 5)
+        self.assertEqual(rows[0]["version"], 1)
+        self.assertEqual(rows[0]["value"], 10)
+        self.assertGreater(rows[0]["words"], 0)
+
+    def test_search_finds_question_by_word(self):
+        theme_identity.record_package_themes(
+            self.conn, 1, 1, package(theme("Реки", QUESTIONS)))
+        found = theme_identity.search_questions(self.conn, "озёра")
+        self.assertEqual(len(found), 1)
+        self.assertIn("озёра", found[0]["text"])
+        self.assertEqual(found[0]["title"], "Реки")
+
+    def test_search_uses_only_latest_version(self):
+        theme_identity.resolve_theme(self.conn, theme("Реки", QUESTIONS))
+        edited = list(QUESTIONS)
+        edited[0] = "Первый вопрос про реки, озёра и болота"
+        theme_identity.resolve_theme(self.conn, theme("Реки", edited))
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM question_index").fetchone()[0], 10)
+        # Правленый вопрос находится, старая версия в выдачу не попадает.
+        found = theme_identity.search_questions(self.conn, "болота")
+        self.assertEqual(len(found), 1)
+        self.assertEqual(len(theme_identity.search_questions(self.conn, "озёра")), 1)
+
+    def test_rebuild_is_idempotent(self):
+        theme_identity.record_package_themes(
+            self.conn, 1, 1, package(theme("Реки", QUESTIONS)))
+        first = theme_identity.report(self.conn)["questions"]
+        self.assertEqual(first, 5)
+        # Всё уже собрано — второй прогон ничего не делает.
+        self.assertEqual(theme_identity.rebuild_questions(self.conn), 0)
+        self.assertEqual(theme_identity.rebuild_questions(self.conn, force=True), 5)
+        self.assertEqual(theme_identity.report(self.conn)["questions"], 5)
+        self.assertEqual(len(theme_identity.search_questions(self.conn, "горы")), 1)
+
+    def test_theme_stats_counts_plays(self):
+        theme_identity.record_package_themes(
+            self.conn, 1, 1, package(theme("Реки", QUESTIONS)))
+        self.conn.execute(
+            "INSERT INTO results (roomid, gameindex, playerid, name, score) "
+            "VALUES (504, 1, 1, 'Игрок', 10)")
+        theme_identity.record_battle_themes(
+            self.conn, 504, 1, "plan", [theme("Реки", QUESTIONS)])
+        row = self.conn.execute("SELECT * FROM theme_stats").fetchone()
+        self.assertEqual(row["plays"], 1)
+        self.assertEqual(row["questions"], 5)
+        self.assertEqual(row["packages"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
