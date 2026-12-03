@@ -807,14 +807,26 @@ function renderGameDetails(data) {
         body.innerHTML = '<p>Подробностей этого боя нет.</p>';
         return;
     }
-    const perTheme = 5;
+    // Разбиваем по темам, а не по фиксированному числу вопросов:
+    // в разных турнирах тем в бое и вопросов в теме бывает по-разному.
     const themes = [];
-    for (let index = 0; index < answers.length; index += perTheme) {
-        themes.push({
-            title: (answers[index] || {}).theme || ('Тема ' + (themes.length + 1)),
-            items: answers.slice(index, index + perTheme)
-        });
-    }
+    answers.forEach(function (answer) {
+        const item = answer || {};
+        const title = item.theme || '';
+        const last = themes.length ? themes[themes.length - 1] : null;
+        const previous = last && last.items.length
+            ? last.items[last.items.length - 1] : null;
+        const newTheme = !last || last.title !== title ||
+            (previous && Number(item.value) <= Number(previous.value));
+        if (newTheme) {
+            themes.push({
+                title: title || ('Тема ' + (themes.length + 1)),
+                items: [item]
+            });
+        } else {
+            last.items.push(item);
+        }
+    });
     const scores = data.scores || [];
     const running = players.map(function () { return 0; });
     let html = '';
