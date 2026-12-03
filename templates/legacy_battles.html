@@ -1,0 +1,165 @@
+{% extends "base.html" %}
+
+{% block content %}
+<style>
+    .legacy-room { margin-bottom: 1.25rem; }
+    .legacy-num { font-variant-numeric: tabular-nums; }
+    .legacy-missing { color: #b02a37; }
+    .legacy-ok { color: #198754; }
+    .legacy-positions { color: #6c757d; font-size: .875rem; }
+</style>
+
+<div class="mb-3">
+    <div class="text-muted small">Администратор сайта</div>
+    <h2 class="mb-1">Старые бои</h2>
+    <div class="text-muted small">
+        Бои, сыгранные до библиотеки: в них сохранились только названия тем.
+        Пакет ищем по совпадению названий — если все темы боя нашлись в одном
+        пакете на разных позициях, предлагаем связать. Подтверждение записывает
+        связи: темы начинают считаться прочитанными.
+    </div>
+</div>
+
+<div id="legacySummary" class="mb-3 text-muted small">Загрузка…</div>
+<div id="legacyRooms"></div>
+
+<script>
+function init_page() {}
+
+function legacyNode(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+}
+
+function legacyPercent(value) {
+    return Math.round((Number(value) || 0) * 100) + '%';
+}
+
+function legacyBattles(room) {
+    return (room.battles || []).filter(function (item) { return item.ready; });
+}
+
+function renderRoom(room) {
+    const card = legacyNode('div', 'card legacy-room');
+    const head = legacyNode('div', 'card-header d-flex justify-content-between '
+        + 'align-items-center flex-wrap gap-2');
+    const title = legacyNode('span', 'fw-semibold');
+    title.appendChild(legacyNode('a', '', 'Комната ' + room.roomid));
+    title.firstChild.href = '/viewbrackets/' + room.roomid;
+    head.appendChild(title);
+
+    const badges = legacyNode('div', 'd-flex align-items-center gap-2 flex-wrap');
+    badges.appendChild(legacyNode('span', 'badge bg-secondary',
+        'боёв ' + room.battles.length));
+    const ready = legacyBattles(room);
+    badges.appendChild(legacyNode('span', ready.length
+        ? 'badge bg-success' : 'badge bg-light text-dark',
+        'готовы ' + ready.length));
+    badges.appendChild(legacyNode('span', 'badge bg-light text-dark',
+        'совпадение ' + legacyPercent(room.coverage)));
+    const button = legacyNode('button', 'btn btn-sm btn-primary',
+        'Подтвердить готовые' + (ready.length ? ' (' + ready.length + ')' : ''));
+    button.disabled = !ready.length;
+    button.onclick = function () { confirmRoom(room, button); };
+    badges.appendChild(button);
+    head.appendChild(badges);
+    card.appendChild(head);
+
+    const body = legacyNode('div', 'table-responsive');
+    const table = legacyNode('table', 'table table-sm table-hover mb-0');
+    const thead = legacyNode('thead');
+    const headRow = legacyNode('tr');
+    ['Бой', 'Пакет', 'Позиции', 'Темы', ''].forEach(function (name) {
+        headRow.appendChild(legacyNode('th', '', name));
+    });
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+
+    const tbody = legacyNode('tbody');
+    room.battles.forEach(function (item) {
+        const row = legacyNode('tr');
+        row.appendChild(legacyNode('td', 'legacy-num', item.gameindex));
+        row.appendChild(legacyNode('td', '', item.ready ? (item.package || '—') : '—'));
+        row.appendChild(legacyNode('td', 'legacy-positions',
+            item.ready ? ((item.positions || []).join(', ') || '—') : '—'));
+        const themes = legacyNode('td');
+        if (item.missing && item.missing.length) {
+            themes.appendChild(legacyNode('span', 'legacy-missing',
+                'не найдено: ' + item.missing.length));
+            themes.appendChild(legacyNode('div', 'legacy-positions',
+                item.missing.join(' · ')));
+        } else {
+            themes.appendChild(legacyNode('span', 'legacy-ok',
+                'все ' + item.titles.length + ' тем в пакете'));
+        }
+        row.appendChild(themes);
+        const status = legacyNode('td');
+        status.appendChild(legacyNode('span', item.ready
+            ? 'badge bg-success' : 'badge bg-warning text-dark',
+            item.ready ? 'можно связать' : 'нужен пакет'));
+        row.appendChild(status);
+        tbody.appendChild(row);
+    });
+    table.appendChild(tbody);
+    body.appendChild(table);
+    card.appendChild(body);
+    return card;
+}
+
+async function loadLegacy() {
+    const summary = document.getElementById('legacySummary');
+    const rooms = document.getElementById('legacyRooms');
+    summary.textContent = 'Загрузка…';
+    rooms.textContent = '';
+    try {
+        const response = await fetch('/api/legacy/suggest');
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.message || ('HTTP ' + response.status));
+        const list = data.rooms || [];
+        const total = list.reduce(function (sum, room) {
+            return sum + room.battles.length;
+        }, 0);
+        const ready = list.reduce(function (sum, room) {
+            return sum + legacyBattles(room).length;
+        }, 0);
+        summary.textContent = 'Комнат: ' + list.length + ', боёв: ' + total
+            + ', готовы к подтверждению: ' + ready + '.';
+        if (!list.length) {
+            rooms.appendChild(legacyNode('div', 'text-muted',
+                'Несвязанных старых боёв нет.'));
+            return;
+        }
+        list.forEach(function (room) { rooms.appendChild(renderRoom(room)); });
+    } catch (error) {
+        summary.textContent = 'Не удалось загрузить: ' + (error.message || error);
+    }
+}
+
+async function confirmRoom(room, button) {
+    const battles = legacyBattles(room).map(function (item) {
+        return {gameindex: item.gameindex, positions: item.positions};
+    });
+    if (!battles.length) return;
+    button.disabled = true;
+    button.textContent = 'Записываем…';
+    try {
+        const response = await fetch('/api/legacy/' + room.roomid + '/confirm', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({battles: battles})
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.message || ('HTTP ' + response.status));
+        await loadLegacy();
+    } catch (error) {
+        button.disabled = false;
+        button.textContent = 'Подтвердить готовые';
+        alert('Не удалось записать связи: ' + (error.message || error));
+    }
+}
+
+loadLegacy();
+</script>
+{% endblock %}

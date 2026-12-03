@@ -13,6 +13,7 @@ import telegram_link
 import site_admin
 import package_library
 import theme_identity
+import legacy_matches
 import secrets
 import hmac
 import pandas as pd
@@ -4285,6 +4286,62 @@ def AdminPage():
         next_roomid_template=None,
         title="Администратор сайта",
     )
+
+
+@app.route('/admin/legacy', subdomain="svoyak")
+@admin_required
+def AdminLegacyPage():
+    """Сверка старых боёв с пакетами: страница администратора."""
+    return render_template("legacy_battles.html", me=current_user(),
+                           title="Старые бои")
+
+
+@app.route('/api/legacy/suggest', subdomain="svoyak")
+@api_admin_required
+def LegacySuggestApi():
+    """Комнаты со старыми боями: какой пакет подходит и на какие позиции."""
+    conn = get_db_connection()
+    try:
+        theme_identity.ensure_theme_tables(conn)
+        # Сверка читает связи тем: догоняем всё, что появилось после старта.
+        theme_identity.backfill(conn)
+        conn.commit()
+        rooms = legacy_matches.suggest(conn)
+    finally:
+        conn.close()
+    return app.response_class(json.dumps({"rooms": rooms}, ensure_ascii=False),
+                              mimetype="application/json")
+
+
+@app.route('/api/legacy/<int:roomid>/confirm', subdomain="svoyak", methods=["POST"])
+@api_admin_required
+def LegacyConfirmApi(roomid):
+    """Подтверждает связи старых боёв: позиции сверяются с предложением."""
+    data = request.get_json(silent=True) or {}
+    battles = data.get("battles")
+    if not isinstance(battles, list) or not battles:
+        return _admin_error("Нет боёв для подтверждения")
+    conn = get_tx_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            links = legacy_matches.confirm(conn, roomid, battles)
+        except ValueError as error:
+            conn.execute("ROLLBACK")
+            return _admin_error(str(error))
+        conn.execute("COMMIT")
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        conn.close()
+    return app.response_class(
+        json.dumps({"status": "ok", "roomid": roomid, "links": links},
+                   ensure_ascii=False),
+        mimetype="application/json")
 
 
 @app.route('/api/admin/rooms/<int:roomid>/delete', subdomain="svoyak", methods=["POST"])
