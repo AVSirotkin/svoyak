@@ -95,6 +95,7 @@
 
 {% for game in games|sort(attribute='order') %}
 {% set binding = assigned.get(game.gameindex) %}
+{% set fact = actual.get(game.gameindex) %}
 <div class="game-card" id="game-{{ game.gameindex }}" data-game="{{ game.gameindex }}">
     <div class="head">
         <span>
@@ -102,7 +103,7 @@
             <span class="text-muted small">· бой {{ game.gameindex }}{% if not free_seating %} · стадия {{ game.stage }} · площадка {{ game.table }}{% endif %}</span>
         </span>
         <span class="text-muted small">
-            {% if binding %}{{ binding.topics|length }} тем{% if binding.source == 'protocol' %} (из пульта){% endif %}{% else %}не назначено{% endif %}
+            {% if binding %}{{ binding.topics|length }} тем{% if binding.source == 'protocol' %} (из пульта){% elif binding.source == 'log' %} (по названиям){% endif %}{% elif fact %} {{ fact.topics|length }} тем (по факту){% else %}не назначено{% endif %}
             {% if binding and binding.played %}
             <span class="badge bg-success" title="бой сыгран: темы взяты из протокола">
                 сыгран
@@ -134,6 +135,26 @@
             <div class="text-muted mt-1" style="font-size: .85em">
                 Бой взят в пульте из раскладки пакета, остальные бои сдвинулись
                 на один вперёд.
+            </div>
+            {% endif %}
+        </div>
+        {% endif %}
+
+        {% if fact and fact.topics %}
+        <div class="mb-2 small">
+            <span class="badge bg-secondary"
+                  title="темы, которые действительно играли в этом бою">по факту</span>
+            <span class="text-muted">{% if fact.source == 'link' %}связи тем{% else %}запись боя{% endif %}</span>
+            {% for topic in fact.topics %}<span class="badge bg-light text-dark border me-1">{{ topic }}</span>{% endfor %}
+            {% if fact.unlinked %}
+            <div class="text-muted mt-1" style="font-size: .85em">
+                нет в библиотеке: {{ fact.unlinked|join(', ') }}
+            </div>
+            {% endif %}
+            {% if fact.differs %}
+            <div class="text-muted mt-1" style="font-size: .85em">
+                В плане {{ fact.planned }} тем, по факту {{ fact.topics|length }}:
+                набор расходится.
             </div>
             {% endif %}
         </div>

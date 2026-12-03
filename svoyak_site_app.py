@@ -2122,8 +2122,60 @@ def PlanQuestionsPage(roomid):
                 "packageid": layout["packageid"] or room_package_for_themes(
                     conn, packages, layout["themes"]),
                 "topics": [package_library.theme_title(theme) for theme in layout["themes"]],
-                "source": "protocol",
+                "source": layout["source"],
             }
+        # Что в бою играли на самом деле: привязки тем точнее названий из
+        # журнала, поэтому они идут первыми, а названия без привязки —
+        # следом, с пометкой «нет в библиотеке».
+        actual = {}
+        try:
+            for row in conn.execute(
+                    "SELECT bt.gameindex AS gameindex, t.title AS title"
+                    " FROM battle_themes bt LEFT JOIN themes t ON t.themeid = bt.themeid"
+                    " WHERE bt.roomid = ?"
+                    " ORDER BY CAST(bt.gameindex AS INTEGER), bt.position", (roomid,)):
+                try:
+                    gameindex = int(row["gameindex"])
+                except (TypeError, ValueError):
+                    continue
+                entry = actual.setdefault(gameindex, {"topics": [], "unlinked": [],
+                                                     "linked": True})
+                title = (row["title"] or "").strip()
+                if title and title not in entry["topics"]:
+                    entry["topics"].append(title)
+        except sqlite3.Error:
+            actual = {}
+        known_titles = set()
+        try:
+            known_titles = {package_library.theme_title_key(row[0])
+                            for row in conn.execute("SELECT title FROM themes")
+                            if row[0]}
+        except sqlite3.Error:
+            known_titles = set()
+        try:
+            legacy = package_library.legacy_layouts(conn)
+        except sqlite3.Error:
+            legacy = {}
+        for (legacy_room, gameindex), game in legacy.items():
+            if legacy_room != roomid:
+                continue
+            entry = actual.setdefault(gameindex, {"topics": [], "unlinked": [],
+                                                  "linked": False})
+            for title in game["titles"]:
+                if title in entry["topics"]:
+                    continue
+                entry["topics"].append(title)
+                if package_library.theme_title_key(title) not in known_titles:
+                    entry["unlinked"].append(title)
+        # Расхождение с планом видно на карточке боя: сколько тем в плане
+        # и сколько их было на самом деле.
+        for gameindex, entry in actual.items():
+            planned = assigned.get(gameindex)
+            entry["source"] = "link" if entry["linked"] else "log"
+            entry["planned"] = len(planned["topics"]) if planned else 0
+            entry["differs"] = bool(planned) and (
+                [topic.strip() for topic in planned["topics"]]
+                != [topic.strip() for topic in entry["topics"]])
         # Идёт только тот бой, в котором уже есть отметки или счёт: у сыгранных
         # протокол — это история, а у будущих он пустая заготовка.
         started = {}
@@ -2171,6 +2223,7 @@ def PlanQuestionsPage(roomid):
     return render_template(
         "plan_questions.html", roomid=roomid, overview=overview, games=games,
         free_seating=free_seating, packages=packages, assigned=assigned, started=started,
+        actual=actual,
         package_layouts=package_layouts, package_presets=package_presets,
         extra=extra, spread_from=spread_from,
         theme_use=theme_use, can_backfill=is_admin(),

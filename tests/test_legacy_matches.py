@@ -293,6 +293,28 @@ class LibraryHistoryTests(LegacyBase):
             conn.close()
 
 
+class PlanFactTests(LegacyBase):
+    def test_plan_page_shows_played_themes(self):
+        response = self.admin.post(BASE + '/api/legacy/%d/confirm' % ROOM,
+                                   json={'battles': [{'gameindex': 1, 'parts': [
+                                       {'libraryid': self.libraryid,
+                                        'positions': [0, 1, 2, 3, 4, 5]}]}]})
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        conn = db()
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO activerooms (roomid, date, venueid, finished) "
+                "VALUES (?, '2020-11-19', 0, 1)", (ROOM,))
+            conn.commit()
+        finally:
+            conn.close()
+        page = self.admin.get(BASE + '/plan/%d/questions' % ROOM)
+        self.assertEqual(page.status_code, 200, page.get_data(as_text=True))
+        text = page.get_data(as_text=True)
+        self.assertIn('по факту', text)
+        self.assertIn(self.titles[0], text)
+
+
 class RightsTests(LegacyBase):
     def test_host_cannot_open_page(self):
         response = self.host.get(BASE + '/admin/legacy')
