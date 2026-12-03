@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """Сверка старых боёв: подсказка пакета, подтверждение связей, права."""
 
 import json
@@ -169,6 +169,32 @@ class SuggestionTests(LegacyBase):
                          [self.libraryid, second])
         self.assertEqual([part['positions'] for part in battle['parts']],
                          [[0, 1, 2, 3], [0, 1]])
+
+    def test_partially_linked_battle_stays_in_list(self):
+        # Так бывало: связи записались не на весь бой, а страница считала
+        # бой исправленным и больше его не показывала.
+        def confirm():
+            return self.admin.post(BASE + '/api/legacy/%d/confirm' % ROOM, json={
+                'battles': [{'gameindex': 1,
+                             'items': items_for(self.libraryid, 6)}]})
+        first = confirm()
+        self.assertEqual(first.status_code, 200, first.get_data(as_text=True))
+        conn = db()
+        conn.execute(
+            "DELETE FROM battle_themes WHERE roomid = ? AND gameindex = 1 "
+            "AND position >= 4", (ROOM,))
+        conn.commit()
+        conn.close()
+        rooms = self.suggest()
+        self.assertEqual(len(rooms), 1, rooms)
+        battle = rooms[0]['battles'][0]
+        self.assertEqual(battle['linked'], 4, battle)
+        self.assertEqual(battle['unlinked'], self.titles[4:], battle)
+        self.assertTrue(battle['ready'], battle)
+        # Дозаписываем остаток: бой закрывается целиком.
+        second = confirm()
+        self.assertEqual(second.status_code, 200, second.get_data(as_text=True))
+        self.assertEqual(self.suggest(), [])
 
     def test_battle_without_package_is_not_ready(self):
         conn = db()

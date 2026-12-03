@@ -108,11 +108,20 @@ function renderRoom(room) {
             themes.appendChild(legacyNode('span', 'legacy-ok',
                 'все ' + item.titles.length + ' тем найдены'));
         }
+        if (item.unlinked && item.unlinked.length) {
+            themes.appendChild(legacyNode('div', 'legacy-positions',
+                'без связи: ' + item.unlinked.join(' · ')));
+        }
         row.appendChild(themes);
         const status = legacyNode('td');
         status.appendChild(legacyNode('span', item.ready
             ? 'badge bg-success' : 'badge bg-warning text-dark',
             item.ready ? 'можно связать' : 'нужен пакет'));
+        // Связи уже есть, но покрывают не весь бой: видно, чего не хватает.
+        if (item.linked && item.linked < item.titles.length) {
+            status.appendChild(legacyNode('div', 'legacy-positions',
+                'связано ' + item.linked + ' из ' + item.titles.length));
+        }
         row.appendChild(status);
         tbody.appendChild(row);
 

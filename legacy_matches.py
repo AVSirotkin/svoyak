@@ -73,11 +73,25 @@ def _played(conn):
 
 
 def _linked(conn):
+    """Сколько тем журнала уже закрыто связями.
+
+    Возвращает {(комната, бой): {название темы: сколько раз}}. Считать
+    «бой связан» по одному факту наличия связей нельзя: связей может быть
+    меньше, чем тем в записи боя, и тогда страница сверки молча теряла бой.
+    """
     try:
-        return {(row[0], row[1]) for row in conn.execute(
-            "SELECT DISTINCT roomid, gameindex FROM battle_themes")}
+        rows = list(conn.execute(
+            "SELECT bt.roomid, bt.gameindex, t.title FROM battle_themes bt "
+            "LEFT JOIN themes t ON t.themeid = bt.themeid"))
     except sqlite3.Error:
-        return set()
+        return {}
+    linked = {}
+    for row in rows:
+        key = (row[0], str(row[1]))
+        counts = linked.setdefault(key, {})
+        title = lib.theme_title_key(row[2] or "")
+        counts[title] = counts.get(title, 0) + 1
+    return linked
 
 
 def _assign(titles, index):
@@ -215,10 +229,19 @@ def suggest(conn, include_linked=False):
         place = (roomid, gameindex)
         if place not in played:
             continue
-        if not include_linked and place in linked:
-            continue
         titles = [title for title in game.get("titles") or [] if title.strip()]
         if not titles:
+            continue
+        covered = dict(linked.get((roomid, str(gameindex))) or {})
+        unlinked = []
+        for title in titles:
+            key = lib.theme_title_key(title)
+            if covered.get(key):
+                covered[key] -= 1
+            else:
+                unlinked.append(title)
+        # Бой считается исправленным, только когда связаны все его темы.
+        if not include_linked and not unlinked:
             continue
         best = _assign(titles, index)
         item = {
@@ -232,6 +255,8 @@ def suggest(conn, include_linked=False):
             "duplicate": best["duplicate"],
             "coverage": best["coverage"],
             "ready": best["ready"],
+            "linked": len(titles) - len(unlinked),
+            "unlinked": unlinked,
         }
         rooms.setdefault(roomid, []).append(item)
     result = []
