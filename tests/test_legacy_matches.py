@@ -480,6 +480,8 @@ class DuplicateTitleTests(LegacyBase):
         self.assertEqual(len(rooms), 1, rooms)
         battle = rooms[0]['battles'][0]
         self.assertEqual(battle['linked'], 2, battle)
+        self.assertEqual([part['positions'] for part in battle['linked_parts']],
+                         [[1, 2]], battle)
         conn = db()
         try:
             expected = conn.execute(

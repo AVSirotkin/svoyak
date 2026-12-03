@@ -131,12 +131,19 @@ function renderRoom(room) {
         row.appendChild(legacyNode('td', 'legacy-num', item.gameindex));
         const packages = legacyNode('td');
         const positions = legacyNode('td', 'legacy-positions');
-        if (item.ready) {
-            (item.parts || []).forEach(function (part) {
+        // У связанного боя показываем записанные позиции, у остальных —
+        // предложение. Иначе после подтверждения колонки не менялись.
+        const written = (item.linked_parts && item.linked_parts.length)
+            ? item.linked_parts : null;
+        const shown = written || ((item.ready && item.parts) || []);
+        if (shown.length) {
+            shown.forEach(function (part) {
                 packages.appendChild(legacyNode('div', '', part.package || '—'));
                 positions.appendChild(legacyNode('div', '',
                     (part.positions || []).join(', ')));
             });
+            positions.appendChild(legacyNode('div', 'legacy-positions',
+                written ? 'по связям' : 'предложение'));
         } else {
             packages.textContent = '—';
             positions.textContent = '—';
@@ -239,7 +246,8 @@ async function loadLegacy(roomid) {
     rooms.textContent = '';
     try {
         const query = roomid ? '?room=' + encodeURIComponent(roomid) : '';
-        const response = await fetch('/api/legacy/suggest' + query);
+        const response = await fetch('/api/legacy/suggest' + query,
+            {cache: 'no-store'});
         const data = await response.json();
         if (!response.ok) throw new Error(data.message || ('HTTP ' + response.status));
         const list = data.rooms || [];

@@ -226,9 +226,11 @@ def suggest(conn, include_linked=False, room=None):
     """
     index = library_index(conn)
     by_place = {}
+    place_by_id = {}
     for places in index.values():
         for place in places:
             by_place[(place["libraryid"], place["position"])] = place["themeid"]
+            place_by_id.setdefault(place["themeid"], place)
     layouts = lib.legacy_layouts(conn)
     played = _played(conn)
     linked = _linked(conn)
@@ -283,11 +285,28 @@ def suggest(conn, include_linked=False, room=None):
             for option in choice["options"]:
                 reachable.add(option["themeid"])
         stray = [themeid for themeid in entry if themeid not in reachable]
+        # Что записано в связях: показываем в таблице именно это, иначе после
+        # подтверждения в колонках осталось бы предложение, а не факт.
+        linked_parts = []
+        by_library = {}
+        for themeid in entry:
+            found_place = place_by_id.get(themeid)
+            if found_place is None:
+                continue
+            part = by_library.get(found_place["libraryid"])
+            if part is None:
+                part = {"libraryid": found_place["libraryid"],
+                        "package": found_place["package"],
+                        "positions": []}
+                by_library[found_place["libraryid"]] = part
+                linked_parts.append(part)
+            part["positions"].append(found_place["position"])
         item = {
             "gameindex": gameindex,
             "titles": titles,
             "players": list(game.get("players") or []),
             "parts": best["parts"],
+            "linked_parts": linked_parts,
             "items": best["items"],
             "choices": best["choices"],
             "missing": best["missing"],
