@@ -89,6 +89,68 @@ class DetailedReportTests(unittest.TestCase):
     def test_missing_report_is_null(self):
         self.assertIsNone(self.report(9))
 
+    def test_bracket_page_can_open_details(self):
+        # Кнопка «Детали» в турнирной сетке должна открывать окно: раньше
+        # функция была только в пульте, и клик падал с ошибкой в консоли.
+        conn = db()
+        conn.execute("DELETE FROM rules WHERE roomid = ?", (ROOM,))
+        conn.execute(
+            "INSERT INTO rules(roomid, name, parameters, brackets) VALUES(?,?,?,?)",
+            (ROOM, 'детали', '{}', json.dumps(
+                {'name': 'детали',
+                 'matches': [{'id': '1', 'type': 'seed', 'participantSlots': 4}]},
+                ensure_ascii=False)))
+        conn.commit()
+        conn.close()
+        try:
+            page = self.client.get(BASE + '/viewbrackets/%d' % ROOM)
+            self.assertEqual(page.status_code, 200, page.get_data(as_text=True))
+            text = page.get_data(as_text=True)
+            self.assertIn('function showMatchDetailsModal', text)
+            self.assertIn('id="gameDetailsModal"', text)
+        finally:
+            conn = db()
+            conn.execute("DELETE FROM rules WHERE roomid = ?", (ROOM,))
+            conn.commit()
+            conn.close()
+
+    def test_string_gameindex_is_the_same_battle(self):
+        # Старые бои писали номер строкой: «5» — это пятый бой.
+        self.add_save('5', ['Первый', 'Второй', '', ''], [10, 20, 0, 0])
+        report = self.report(5)
+        self.assertEqual(report['players'], ['Первый', 'Второй', '', ''])
+        self.assertEqual(report['scores'], [10, 20, 0, 0])
+
+    def test_protocol_battle_has_details_without_log(self):
+        # Новый бой: старого detailed нет, подробности берём из протокола.
+        conn = db()
+        conn.execute(
+            "INSERT OR REPLACE INTO game_protocols (roomid, gameindex, payload, updated_at) "
+            "VALUES (?, ?, ?, CURRENT_TIMESTAMP)",
+            (ROOM, 6, json.dumps({
+                "players": [{"playerid": 11, "name": "Аня", "place": 1},
+                            {"playerid": 22, "name": "Боря", "place": 2}],
+                "scores": {"11": 30, "22": -10},
+                "marks": {"0:11": "plus", "1:22": "minus"},
+                "themes": [
+                    {"topic": "Реки", "questions": [
+                        {"value": 10, "text": "первый", "answer": "ответ"},
+                        {"value": 20, "text": "второй", "answer": "ответ"}]},
+                    {"topic": "Горы", "questions": [
+                        {"value": 10, "text": "третий", "answer": "ответ"}]},
+                ],
+            }, ensure_ascii=False)))
+        conn.commit()
+        conn.close()
+        report = self.report(6)
+        self.assertEqual(report['players'], ['Аня', 'Боря'])
+        self.assertEqual(report['scores'], [30, -10])
+        self.assertEqual([item['theme'] for item in report['answers']],
+                         ['Реки', 'Реки', 'Горы'])
+        self.assertEqual(report['answers'][0]['playerAnswers'], [True, None])
+        self.assertEqual(report['answers'][1]['playerAnswers'], [None, False])
+        self.assertEqual(report['answers'][2]['playerAnswers'], [None, None])
+
 
 if __name__ == '__main__':
     unittest.main()

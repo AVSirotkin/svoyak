@@ -220,6 +220,80 @@
     width: 100%;
     margin-top: 8px;
 }
+/* Детали боя: разбор по вопросам в модальном окне */
+.details-modal {
+    display: none;
+    position: fixed;
+    z-index: 1000;
+    left: 0;
+    top: 0;
+    width: 100%;
+    height: 100%;
+    overflow: auto;
+    background: rgba(0, 0, 0, 0.5);
+}
+.details-modal .details-content {
+    background: #fefefe;
+    margin: 5% auto;
+    padding: 20px;
+    border: 1px solid #888;
+    width: 90%;
+    max-width: 1100px;
+    border-radius: 8px;
+    box-shadow: 0 4px 8px rgba(0, 0, 0, 0.2);
+}
+.details-close {
+    color: #aaa;
+    float: right;
+    font-size: 28px;
+    font-weight: bold;
+    line-height: 1;
+    cursor: pointer;
+}
+.details-close:hover {
+    color: black;
+}
+.details-table {
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
+}
+.details-table th,
+.details-table td {
+    border: 1px solid #ddd;
+    padding: 8px;
+    text-align: center;
+    vertical-align: top;
+    position: relative;
+}
+.details-table th {
+    background: #f2f2f2;
+}
+.details-table th:first-child,
+.details-table td:first-child {
+    width: 80px;
+}
+.details-table .details-theme {
+    background: #e3f2fd;
+    font-weight: bold;
+    text-align: left;
+}
+.details-table .details-plus {
+    background: #c8e6c9;
+}
+.details-table .details-minus {
+    background: #ffcdd2;
+}
+.details-table .details-score {
+    display: block;
+    font-size: 10px;
+    color: #666;
+    text-align: right;
+    margin-top: 5px;
+}
+.details-themes {
+    margin: 8px 0 12px;
+}
    </style>
 
 
@@ -679,7 +753,139 @@ document.addEventListener('DOMContentLoaded', () => {
     redrawBrackets()
 });
 
+// ---------- Детали боя ----------
+// Кнопка «Детали» в сетке: темы, номиналы и кто что взял.
+// Данные берём у сервера: в старых боях сохранён разбор по вопросам,
+// в новых он строится из протокола.
+
+function detailsEscape(value) {
+    if (value === null || value === undefined) return '';
+    return String(value).replace(/[&<>]/g, function (symbol) {
+        if (symbol === '&') return '&amp;';
+        if (symbol === '<') return '&lt;';
+        if (symbol === '>') return '&gt;';
+        return symbol;
+    });
+}
+
+function showMatchDetailsModal(game) {
+    const gameIndex = (game && typeof game === 'object' && game.gameindex !== undefined)
+        ? game.gameindex : game;
+    const modal = document.getElementById('gameDetailsModal');
+    const title = document.getElementById('modalTitle');
+    const body = document.getElementById('modalBody');
+    if (!modal || !title || !body) return;
+    modal.style.display = 'block';
+    title.textContent = 'Игра ' + gameIndex + ' — загрузка...';
+    body.innerHTML = '<p>Загрузка данных...</p>';
+    fetch('/api/detailed/{{roomid}}/' + encodeURIComponent(gameIndex))
+        .then(function (response) {
+            if (!response.ok) throw new Error('HTTP ' + response.status);
+            return response.json();
+        })
+        .then(function (data) {
+            if (!data) {
+                title.textContent = 'Игра ' + gameIndex;
+                body.innerHTML = '<p>Подробностей этого боя нет: он сохранён без разбора по вопросам.</p>';
+                return;
+            }
+            title.textContent = 'Игра ' + gameIndex + ' — детали';
+            renderGameDetails(data);
+        })
+        .catch(function (error) {
+            title.textContent = 'Игра ' + gameIndex;
+            body.innerHTML = '<p style="color:#c00;">Не удалось загрузить детали: ' +
+                detailsEscape(error.message) + '</p>';
+        });
+}
+
+function renderGameDetails(data) {
+    const players = data.players || [];
+    const answers = data.answers || [];
+    const body = document.getElementById('modalBody');
+    if (!players.length || !answers.length) {
+        body.innerHTML = '<p>Подробностей этого боя нет.</p>';
+        return;
+    }
+    const perTheme = 5;
+    const themes = [];
+    for (let index = 0; index < answers.length; index += perTheme) {
+        themes.push({
+            title: (answers[index] || {}).theme || ('Тема ' + (themes.length + 1)),
+            items: answers.slice(index, index + perTheme)
+        });
+    }
+    const scores = data.scores || [];
+    const running = players.map(function () { return 0; });
+    let html = '';
+    if (data.date) {
+        html += '<p><strong>Дата:</strong> ' +
+            detailsEscape(new Date(data.date).toLocaleString()) + '</p>';
+    }
+    html += '<p class="details-themes"><strong>Темы:</strong> ' +
+        themes.map(function (theme) { return detailsEscape(theme.title); }).join(' · ') +
+        '</p>';
+    if (scores.length) {
+        html += '<p><strong>Итог:</strong> ' + players.map(function (name, index) {
+            return detailsEscape(name) + ': ' +
+                (scores[index] !== undefined && scores[index] !== null ? scores[index] : '—');
+        }).join(', ') + '</p>';
+    }
+    html += '<div style="overflow-x:auto;"><table class="details-table"><thead><tr>' +
+        '<th>Вопрос</th>';
+    players.forEach(function (name) {
+        html += '<th>' + detailsEscape(name) + '</th>';
+    });
+    html += '</tr></thead><tbody>';
+    themes.forEach(function (theme) {
+        html += '<tr><td class="details-theme" colspan="' + (players.length + 1) + '">' +
+            detailsEscape(theme.title) + '</td></tr>';
+        theme.items.forEach(function (question) {
+            const value = question.value;
+            html += '<tr><td><strong>' + detailsEscape(value) + '</strong></td>';
+            (question.playerAnswers || []).forEach(function (answer, playerIndex) {
+                let cell = '';
+                let text = '';
+                if (answer === true) {
+                    cell = ' details-plus';
+                    text = '+' + value;
+                    running[playerIndex] += Number(value) || 0;
+                } else if (answer === false) {
+                    cell = ' details-minus';
+                    text = '−' + value;
+                    running[playerIndex] -= Number(value) || 0;
+                }
+                html += '<td class="' + cell.trim() + '"><span>' + text + '</span>' +
+                    '<span class="details-score">' + running[playerIndex] + '</span></td>';
+            });
+            html += '</tr>';
+        });
+    });
+    html += '</tbody></table></div>';
+    body.innerHTML = html;
+}
+
+document.addEventListener('DOMContentLoaded', function () {
+    const modal = document.getElementById('gameDetailsModal');
+    if (!modal) return;
+    const close = document.getElementById('gameDetailsClose');
+    if (close) close.onclick = function () { modal.style.display = 'none'; };
+    modal.addEventListener('click', function (event) {
+        if (event.target === modal) modal.style.display = 'none';
+    });
+    document.addEventListener('keydown', function (event) {
+        if (event.key === 'Escape') modal.style.display = 'none';
+    });
+});
 </script>
+
+<div id="gameDetailsModal" class="details-modal">
+    <div class="details-content">
+        <span class="details-close" id="gameDetailsClose">&times;</span>
+        <h2 id="modalTitle">Детали игры</h2>
+        <div id="modalBody"></div>
+    </div>
+</div>
 </body>
 </html>
 

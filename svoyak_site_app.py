@@ -5676,14 +5676,69 @@ def detailed(roomid, gameindex, return_json = True):
             rj = json.loads(rs["data"])
         except (TypeError, ValueError):
             continue
-        if rj.get("gameindex") != gameindex:
+        # Старые бои писали номер строкой: «3» и 3 — один и тот же бой.
+        try:
+            if int(rj.get("gameindex")) != gameindex:
+                continue
+        except (TypeError, ValueError):
             continue
-        if "detailed" in rj:
+        if isinstance(rj.get("detailed"), dict):
             # Бой могли сохранить повторно (поправили счёт или имена) —
             # отчёт показываем по последнему сохранению.
             res = rj["detailed"]
+    if res is None:
+        res = protocol_detailed(conn, roomid, gameindex)
     conn.close()
-    return(json.dumps(res))
+    # Явный JSON: страница разбирает ответ как json, а не как разметку.
+    return app.response_class(json.dumps(res, ensure_ascii=False),
+                              mimetype="application/json")
+
+
+def protocol_detailed(conn, roomid, gameindex):
+    """Подробности боя из протокола: у новых боёв нет старого detailed.
+
+    Возвращает ту же форму, что и старый разбор: темы, номиналы и ответы
+    игроков, — чтобы страница показывала детали любого боя.
+    """
+    try:
+        row = conn.execute(
+            "SELECT payload, updated_at FROM game_protocols "
+            "WHERE roomid = ? AND gameindex = ?", (roomid, gameindex)
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    payload = package_library.load_json(row["payload"])
+    themes = [theme for theme in (payload.get("themes") or []) if isinstance(theme, dict)]
+    players = [player for player in (payload.get("players") or [])
+               if isinstance(player, dict) and player.get("name")]
+    if not themes or not players:
+        return None
+    scores = payload.get("scores") or {}
+    marks = payload.get("marks") or {}
+    answers = []
+    index = 0
+    for theme in themes:
+        for question in theme.get("questions") or []:
+            if not isinstance(question, dict):
+                continue
+            item = {"theme": theme.get("topic") or "", "value": question.get("value"),
+                    "playerAnswers": []}
+            for player in players:
+                mark = marks.get("%s:%s" % (index, player.get("playerid")))
+                item["playerAnswers"].append(
+                    True if mark == "plus" else (False if mark == "minus" else None))
+            answers.append(item)
+            index += 1
+    return {
+        "players": [player.get("name") for player in players],
+        "scores": [scores.get(str(player.get("playerid")),
+                              scores.get(player.get("playerid"))) for player in players],
+        "answers": answers,
+        "date": row["updated_at"] or "",
+        "halfMinus": payload.get("halfMinus"),
+    }
 
 
 
