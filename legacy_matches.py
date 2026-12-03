@@ -100,7 +100,7 @@ def _assign(titles, index):
         if best is None or _score(candidate) > _score(best):
             best = candidate
     if best is None:
-        best = {"parts": [], "items": [], "missing": list(titles),
+        best = {"parts": [], "items": [], "choices": [], "missing": list(titles),
                 "duplicate": repeat, "coverage": 0.0, "ready": False}
     if repeat:
         best["duplicate"] = repeat
@@ -159,9 +159,39 @@ def _assign_with_primary(titles, by_package, primary):
         items.append({"libraryid": place["libraryid"],
                       "position": place["position"]})
     found = len(titles) - len(missing)
+    # Одноимённых тем в пакете бывает несколько: какая из них игралась, по
+    # названию не понять, но ведущий может знать позицию. Показываем все
+    # варианты, чтобы он выбрал нужный.
+    choices = []
+    for number, title in enumerate(titles):
+        if title not in chosen:
+            continue
+        options = []
+        seen = set()
+        for entry in by_package.values():
+            for place in entry.get(title) or []:
+                pair = (place["libraryid"], place["position"])
+                if pair in seen:
+                    continue
+                seen.add(pair)
+                options.append({"libraryid": place["libraryid"],
+                                "package": place["package"],
+                                "position": place["position"]})
+        if len(options) < 2:
+            continue
+        options.sort(key=lambda option: (option["libraryid"], option["position"]))
+        chosen_place = chosen[title]
+        choices.append({
+            "index": number,
+            "title": title,
+            "options": options,
+            "selected_libraryid": chosen_place["libraryid"],
+            "selected_position": chosen_place["position"],
+        })
     return {
         "parts": parts,
         "items": items,
+        "choices": choices,
         "missing": missing,
         "duplicate": [],
         "coverage": round(found / float(len(titles) or 1), 3),
@@ -197,6 +227,7 @@ def suggest(conn, include_linked=False):
             "players": list(game.get("players") or []),
             "parts": best["parts"],
             "items": best["items"],
+            "choices": best["choices"],
             "missing": best["missing"],
             "duplicate": best["duplicate"],
             "coverage": best["coverage"],
@@ -231,10 +262,11 @@ def room_suggestion(conn, roomid, include_linked=False):
 def confirm(conn, roomid, battles):
     """Записывает подтверждённые связи. Возвращает число связей.
 
-    battles — [{"gameindex": 1, "parts": [{"libraryid": 8, "positions": [0, 2]}]}].
-    Бой может быть собран из нескольких пакетов — тогда частей несколько.
-    Части сверяются с предложением: подделать запрос и связать произвольные
-    темы нельзя.
+    battles — [{"gameindex": 1, "items": [{"libraryid": 8, "position": 0}, …]}],
+    порядок items — порядок тем в бою. Бой может быть собран из нескольких
+    пакетов. Каждая пара «пакет + позиция» проверяется: на этой позиции
+    должна стоять тема с тем же названием, что и в бою. Поэтому подделать
+    запрос нельзя, а выбрать другую из одноимённых тем — можно.
     """
     theme_identity.ensure_theme_tables(conn)
     # Считаем предложение и по уже связанным боям: повторное подтверждение
@@ -243,30 +275,48 @@ def confirm(conn, roomid, battles):
     if room is None:
         raise ValueError("для комнаты нет предложения")
     by_index = {int(item["gameindex"]): item for item in room["battles"]}
+    index = library_index(conn)
     written = 0
     for item in battles:
         gameindex = _number(item.get("gameindex"), "некорректный номер боя")
         proposal = by_index.get(gameindex)
         if proposal is None:
             raise ValueError("бой %s не предлагался" % gameindex)
-        if not proposal["parts"]:
+        titles = proposal["titles"]
+        if not proposal["items"]:
             raise ValueError("бою %s не нашлось пакета" % gameindex)
-        if _parts(item.get("parts")) != _parts(proposal["parts"]):
-            raise ValueError("части боя %s не совпадают с предложением" % gameindex)
+        items = item.get("items")
+        if not isinstance(items, list) or len(items) != len(titles):
+            raise ValueError("в бое %s должно быть %s тем" % (gameindex, len(titles)))
+        resolved = []
+        for number, choice in enumerate(items):
+            if not isinstance(choice, dict):
+                raise ValueError("некорректная тема в бое %s" % gameindex)
+            libraryid = _number(choice.get("libraryid"), "некорректный пакет")
+            place = _number(choice.get("position"), "некорректная позиция")
+            title = titles[number]
+            key = lib.theme_title_key(title)
+            found = None
+            for candidate in index.get(key) or []:
+                if (candidate["libraryid"], candidate["position"]) == (libraryid, place):
+                    found = candidate
+                    break
+            if found is None:
+                raise ValueError(
+                    "тема «%s» не стоит на позиции %s в пакете %s"
+                    % (title, place, libraryid))
+            resolved.append(found)
         conn.execute(
             "DELETE FROM battle_themes WHERE roomid = ? AND gameindex = ? AND source = ?",
             (roomid, gameindex, SOURCE))
-        position = 0
-        for place in proposal.get("items") or []:
-            theme = _places(conn, place["libraryid"], [place["position"]])[0]
+        for position, place in enumerate(resolved):
             conn.execute(
                 "INSERT OR REPLACE INTO battle_themes "
                 "(roomid, gameindex, source, position, themeid, version) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
-                (roomid, gameindex, SOURCE, position, theme["themeid"],
-                 theme["version"]))
+                (roomid, gameindex, SOURCE, position, place["themeid"],
+                 place["version"]))
             written += 1
-            position += 1
     return written
 
 
@@ -275,34 +325,3 @@ def _number(value, message):
         return int(value)
     except (TypeError, ValueError):
         raise ValueError(message)
-
-
-def _parts(value):
-    """Части боя в сравнимом виде: пакет и позиции."""
-    result = []
-    for part in value or []:
-        if not isinstance(part, dict):
-            raise ValueError("некорректная часть боя")
-        result.append((
-            _number(part.get("libraryid"), "некорректный пакет"),
-            [_number(position, "некорректная позиция")
-             for position in part.get("positions") or []],
-        ))
-    return result
-
-
-def _places(conn, libraryid, positions):
-    """Темы пакета по позициям — из последней ревизии."""
-    revision = conn.execute(
-        "SELECT MAX(revision) FROM package_revisions WHERE libraryid = ?",
-        (libraryid,)).fetchone()[0]
-    result = []
-    for position in positions:
-        row = conn.execute(
-            "SELECT themeid, version FROM package_themes "
-            "WHERE libraryid = ? AND revision = ? AND position = ?",
-            (libraryid, revision, position)).fetchone()
-        if row is None:
-            raise ValueError("в пакете нет позиции %s" % position)
-        result.append({"themeid": row["themeid"], "version": row["version"]})
-    return result

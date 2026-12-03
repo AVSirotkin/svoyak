@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """Сверка старых боёв: подсказка пакета, подтверждение связей, права."""
 
 import json
@@ -114,13 +114,16 @@ class LegacyBase(unittest.TestCase):
         return client
 
     def upload(self, titles):
+        return self.upload_data(package_data(titles))
+
+    def upload_data(self, data):
         conn = db()
         try:
             package_library.ensure_library(conn)
             cursor = conn.execute("INSERT INTO package_library (name) VALUES (?)",
                                   ("Старый пакет " + self.suffix,))
             libraryid = cursor.lastrowid
-            package_library.add_revision(conn, libraryid, package_data(titles))
+            package_library.add_revision(conn, libraryid, data)
             conn.commit()
         finally:
             conn.close()
@@ -184,14 +187,19 @@ class SuggestionTests(LegacyBase):
         self.assertEqual(battles[2]['missing'], ['Неизвестная тема %s' % self.suffix])
 
 
+def items_for(libraryid, count):
+    return [{'libraryid': libraryid, 'position': position}
+            for position in range(count)]
+
+
 class ConfirmTests(LegacyBase):
     def confirm(self, battles):
         return self.admin.post(BASE + '/api/legacy/%d/confirm' % ROOM,
                                json={'battles': battles})
 
     def test_confirm_writes_legacy_links(self):
-        response = self.confirm([{'gameindex': 1, 'parts': [
-            {'libraryid': self.libraryid, 'positions': [0, 1, 2, 3, 4, 5]}]}])
+        response = self.confirm([{'gameindex': 1,
+                                  'items': items_for(self.libraryid, 6)}])
         self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
         body = json.loads(response.get_data(as_text=True))
         self.assertEqual(body['links'], 6)
@@ -221,9 +229,12 @@ class ConfirmTests(LegacyBase):
                                      self.titles[1], 'Вторая %s 1' % self.suffix])))
         conn.commit()
         conn.close()
-        response = self.confirm([{'gameindex': 1, 'parts': [
-            {'libraryid': self.libraryid, 'positions': [0, 1]},
-            {'libraryid': second, 'positions': [0, 1]}]}])
+        response = self.confirm([{'gameindex': 1, 'items': [
+            {'libraryid': self.libraryid, 'position': 0},
+            {'libraryid': second, 'position': 0},
+            {'libraryid': self.libraryid, 'position': 1},
+            {'libraryid': second, 'position': 1},
+        ]}])
         self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
         self.assertEqual(json.loads(response.get_data(as_text=True))['links'], 4)
         conn = db()
@@ -247,8 +258,9 @@ class ConfirmTests(LegacyBase):
             conn.close()
 
     def test_confirm_rejects_other_positions(self):
-        response = self.confirm([{'gameindex': 1, 'parts': [
-            {'libraryid': self.libraryid, 'positions': [0, 1, 2, 3, 4, 6]}]}])
+        response = self.confirm([{'gameindex': 1, 'items': [
+            {'libraryid': self.libraryid, 'position': position}
+            for position in (0, 1, 2, 3, 4, 6)]}])
         self.assertEqual(response.status_code, 400, response.get_data(as_text=True))
         conn = db()
         try:
@@ -259,8 +271,7 @@ class ConfirmTests(LegacyBase):
         self.assertEqual(count, 0)
 
     def test_confirm_is_idempotent(self):
-        payload = [{'gameindex': 1, 'parts': [
-            {'libraryid': self.libraryid, 'positions': [0, 1, 2, 3, 4, 5]}]}]
+        payload = [{'gameindex': 1, 'items': items_for(self.libraryid, 6)}]
         first = self.confirm(payload)
         second = self.confirm(payload)
         self.assertEqual(first.status_code, 200)
@@ -277,9 +288,8 @@ class ConfirmTests(LegacyBase):
 class LibraryHistoryTests(LegacyBase):
     def test_confirmed_battle_counts_in_library(self):
         response = self.admin.post(BASE + '/api/legacy/%d/confirm' % ROOM,
-                                   json={'battles': [{'gameindex': 1, 'parts': [
-                                       {'libraryid': self.libraryid,
-                                        'positions': [0, 1, 2, 3, 4, 5]}]}]})
+                                   json={'battles': [{'gameindex': 1, 
+                                        'items': items_for(self.libraryid, 6)}]})
         self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
         conn = db()
         try:
@@ -296,9 +306,8 @@ class LibraryHistoryTests(LegacyBase):
 class PlanFactTests(LegacyBase):
     def test_plan_page_shows_played_themes(self):
         response = self.admin.post(BASE + '/api/legacy/%d/confirm' % ROOM,
-                                   json={'battles': [{'gameindex': 1, 'parts': [
-                                       {'libraryid': self.libraryid,
-                                        'positions': [0, 1, 2, 3, 4, 5]}]}]})
+                                   json={'battles': [{'gameindex': 1, 
+                                        'items': items_for(self.libraryid, 6)}]})
         self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
         conn = db()
         try:
@@ -313,6 +322,88 @@ class PlanFactTests(LegacyBase):
         text = page.get_data(as_text=True)
         self.assertIn('по факту', text)
         self.assertIn(self.titles[0], text)
+
+
+class DuplicateTitleTests(LegacyBase):
+    """Одноимённые темы: ведущий выбирает нужную позицию руками."""
+
+    def setUp(self):
+        super().setUp()
+        self.title = 'Дубль ' + self.suffix
+        self.other = 'Ещё ' + self.suffix
+        self.libraryid = self.upload_data({
+            "topics": [
+                {"topic": self.title, "questions": [
+                    {"value": 10, "text": "первый вариант", "answer": "а"}]},
+                {"topic": self.title, "questions": [
+                    {"value": 20, "text": "второй вариант", "answer": "б"}]},
+                {"topic": self.other, "questions": [
+                    {"value": 30, "text": "третья тема", "answer": "в"}]},
+            ],
+            "sourceFileName": "dup.json",
+        })
+        conn = db()
+        try:
+            conn.execute("DELETE FROM log WHERE roomid = ?", (ROOM,))
+            conn.execute(
+                "INSERT INTO log (date, roomid, event, data) VALUES (?, ?, ?, ?)",
+                ('Wed Nov 19 20:00:00 2020', ROOM, 'save game result',
+                 legacy_row(1, [self.title, self.other])))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def battle(self):
+        rooms = self.suggest()
+        self.assertTrue(rooms, rooms)
+        return rooms[0]['battles'][0]
+
+    def test_choices_list_both_positions(self):
+        battle = self.battle()
+        self.assertTrue(battle['ready'], battle)
+        self.assertEqual(len(battle['choices']), 1, battle)
+        choice = battle['choices'][0]
+        self.assertEqual(choice['title'], self.title)
+        self.assertEqual([option['position'] for option in choice['options']],
+                         [0, 1])
+
+    def test_confirm_uses_chosen_position(self):
+        response = self.admin.post(BASE + '/api/legacy/%d/confirm' % ROOM, json={
+            'battles': [{'gameindex': 1, 'items': [
+                {'libraryid': self.libraryid, 'position': 1},
+                {'libraryid': self.libraryid, 'position': 2},
+            ]}]})
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        conn = db()
+        try:
+            rows = conn.execute(
+                "SELECT position, themeid FROM battle_themes "
+                "WHERE roomid = ? AND gameindex = 1 AND source = 'legacy' "
+                "ORDER BY position", (ROOM,)).fetchall()
+            self.assertEqual([row['position'] for row in rows], [0, 1])
+            second = conn.execute(
+                "SELECT themeid FROM package_themes WHERE libraryid = ? "
+                "AND revision = 1 AND position = 1",
+                (self.libraryid,)).fetchone()[0]
+            self.assertEqual(rows[0]['themeid'], second)
+        finally:
+            conn.close()
+
+    def test_confirm_rejects_position_with_other_title(self):
+        response = self.admin.post(BASE + '/api/legacy/%d/confirm' % ROOM, json={
+            'battles': [{'gameindex': 1, 'items': [
+                {'libraryid': self.libraryid, 'position': 2},
+                {'libraryid': self.libraryid, 'position': 0},
+            ]}]})
+        self.assertEqual(response.status_code, 400, response.get_data(as_text=True))
+        conn = db()
+        try:
+            count = conn.execute(
+                "SELECT COUNT(*) FROM battle_themes WHERE roomid = ?",
+                (ROOM,)).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(count, 0)
 
 
 class RightsTests(LegacyBase):
@@ -330,9 +421,8 @@ class RightsTests(LegacyBase):
         response = self.host.get(BASE + '/api/legacy/suggest')
         self.assertEqual(response.status_code, 403)
         response = self.host.post(BASE + '/api/legacy/%d/confirm' % ROOM,
-                                  json={'battles': [{'gameindex': 1, 'parts': [
-                                      {'libraryid': self.libraryid,
-                                       'positions': [0, 1, 2, 3, 4, 5]}]}]})
+                                  json={'battles': [{'gameindex': 1, 
+                                        'items': items_for(self.libraryid, 6)}]})
         self.assertEqual(response.status_code, 403)
 
     def test_admin_sees_page(self):

@@ -81,6 +81,7 @@ function renderRoom(room) {
 
     const tbody = legacyNode('tbody');
     room.battles.forEach(function (item) {
+        item.items = item.items || [];
         const row = legacyNode('tr');
         row.appendChild(legacyNode('td', 'legacy-num', item.gameindex));
         const packages = legacyNode('td');
@@ -114,6 +115,49 @@ function renderRoom(room) {
             item.ready ? 'можно связать' : 'нужен пакет'));
         row.appendChild(status);
         tbody.appendChild(row);
+
+        if (item.ready && item.choices && item.choices.length) {
+            const extra = legacyNode('tr');
+            const cell = legacyNode('td');
+            cell.colSpan = 5;
+            cell.className = 'small';
+            item.choices.forEach(function (choice) {
+                const line = legacyNode('div',
+                    'd-flex align-items-center gap-2 mt-1 flex-wrap');
+                line.appendChild(legacyNode('span', 'text-muted',
+                    'какая тема: ' + choice.title));
+                const select = document.createElement('select');
+                select.className = 'form-select form-select-sm';
+                select.style.width = 'auto';
+                choice.options.forEach(function (option) {
+                    const node = document.createElement('option');
+                    node.value = option.libraryid + ':' + option.position;
+                    node.textContent = (option.package
+                            || ('пакет ' + option.libraryid))
+                        + ' · позиция ' + option.position;
+                    if (option.libraryid === choice.selected_libraryid
+                            && option.position === choice.selected_position) {
+                        node.selected = true;
+                    }
+                    select.appendChild(node);
+                });
+                select.onchange = function () {
+                    const pair = select.value.split(':');
+                    item.items[choice.index] = {
+                        libraryid: Number(pair[0]),
+                        position: Number(pair[1])
+                    };
+                    item.refined = true;
+                    status.textContent = '';
+                    status.appendChild(legacyNode('span', 'badge bg-info text-dark',
+                        'уточнено'));
+                };
+                line.appendChild(select);
+                cell.appendChild(line);
+            });
+            extra.appendChild(cell);
+            tbody.appendChild(extra);
+        }
     });
     table.appendChild(tbody);
     body.appendChild(table);
@@ -152,7 +196,7 @@ async function loadLegacy() {
 
 async function confirmRoom(room, button) {
     const battles = legacyBattles(room).map(function (item) {
-        return {gameindex: item.gameindex, parts: item.parts};
+        return {gameindex: item.gameindex, items: item.items};
     });
     if (!battles.length) return;
     button.disabled = true;
