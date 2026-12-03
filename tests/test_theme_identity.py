@@ -29,6 +29,8 @@ def make_db():
         " payload TEXT, updated_at TEXT);"
         "CREATE TABLE game_protocols (roomid INTEGER, gameindex INTEGER, payload TEXT,"
         " updated_at TEXT, updated_by TEXT, revision INTEGER, mode TEXT);"
+        "CREATE TABLE results (roomid INTEGER, gameindex INTEGER, playerid INTEGER,"
+        " name TEXT, score INTEGER, position REAL, points REAL, gamenumber INTEGER);"
     )
     theme_identity.ensure_theme_tables(conn)
     return conn
@@ -160,6 +162,10 @@ class PackageTests(unittest.TestCase):
         self.conn.execute(
             "INSERT INTO game_protocols (roomid, gameindex, payload) VALUES (500, 1, ?)",
             (json.dumps(protocol, ensure_ascii=False),))
+        # Бой 500/1 сыгран: только у сыгранного боя темы попадают в связи.
+        self.conn.execute(
+            "INSERT INTO results (roomid, gameindex, playerid, name, score) "
+            "VALUES (500, 1, 1, 'Игрок', 10)")
         stats = theme_identity.backfill(self.conn)
         # Все три темы — разные наборы вопросов: три темы.
         self.assertEqual(stats["themes"], 3)
@@ -170,6 +176,9 @@ class PackageTests(unittest.TestCase):
 
     def test_battle_themes_replace_on_rebind(self):
         first_id = theme_identity.resolve_theme(self.conn, theme("Реки", QUESTIONS))
+        self.conn.execute(
+            "INSERT INTO results (roomid, gameindex, playerid, name, score) "
+            "VALUES (501, 1, 1, 'Игрок', 10)")
         theme_identity.record_battle_themes(
             self.conn, 501, 1, "plan", [theme("Реки", QUESTIONS)])
         first = theme_identity.theme_card(self.conn, first_id)
@@ -179,6 +188,30 @@ class PackageTests(unittest.TestCase):
             self.conn, 501, 1, "plan", [theme("Горы", other_questions("горы"))])
         card = theme_identity.theme_card(self.conn, first_id)
         self.assertEqual(len(card["battles"]), 0)
+
+    def test_unplayed_battle_has_no_links(self):
+        # Раскладку сохранили, а бой не играли: связей нет.
+        theme_identity.record_battle_themes(
+            self.conn, 502, 1, "plan", [theme("Реки", QUESTIONS)])
+        self.assertEqual(theme_identity.report(self.conn)["battles"], 0)
+        self.conn.execute(
+            "INSERT INTO results (roomid, gameindex, playerid, name, score) "
+            "VALUES (502, 1, 1, 'Игрок', 10)")
+        theme_identity.record_battle_themes(
+            self.conn, 502, 1, "plan", [theme("Реки", QUESTIONS)])
+        self.assertEqual(theme_identity.report(self.conn)["battles"], 1)
+
+    def test_prune_removes_links_of_unplayed_battle(self):
+        self.conn.execute(
+            "INSERT INTO results (roomid, gameindex, playerid, name, score) "
+            "VALUES (503, 1, 1, 'Игрок', 10)")
+        theme_identity.record_battle_themes(
+            self.conn, 503, 1, "plan", [theme("Реки", QUESTIONS)])
+        self.assertEqual(theme_identity.report(self.conn)["battles"], 1)
+        # Результат удалили (бой отменили) — связи тоже должны уйти.
+        self.conn.execute("DELETE FROM results WHERE roomid = 503")
+        self.assertEqual(theme_identity.prune_unplayed(self.conn), 1)
+        self.assertEqual(theme_identity.report(self.conn)["battles"], 0)
 
 
 if __name__ == "__main__":

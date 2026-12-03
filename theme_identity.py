@@ -279,11 +279,40 @@ def record_package_themes(conn, libraryid, revision, data, stats=None):
     return stats
 
 
+def battle_played(conn, roomid, gameindex):
+    """Сыгран ли бой: есть ли у него результат.
+
+    Раскладку можно сохранить заранее, а протокол ведущий открывает ещё до
+    первого вопроса — связывать темы с боем в такие моменты нельзя, иначе
+    несыгранный бой попадёт в отчёты «эта тема уже звучала».
+    """
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM results WHERE roomid = ? AND gameindex = ? LIMIT 1",
+            (roomid, gameindex),
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    return row is not None
+
+
+def _clear_battle_themes(conn, roomid, gameindex):
+    """Убирает связи боя целиком: он оказался черновиком."""
+    conn.execute(
+        "DELETE FROM battle_themes WHERE roomid = ? AND gameindex = ?",
+        (roomid, gameindex),
+    )
+
+
 def record_battle_themes(conn, roomid, gameindex, source, themes, stats=None):
-    """Связывает темы боя (план или протокол) с идентификаторами."""
+    """Связывает темы сыгранного боя (план или протокол) с идентификаторами."""
     ensure_theme_tables(conn)
     if stats is None:
         stats = {}
+    if not battle_played(conn, roomid, gameindex):
+        # Черновик плана или открытый протокол: связей быть не должно.
+        _clear_battle_themes(conn, roomid, gameindex)
+        return stats
     themes = [theme for theme in themes or [] if isinstance(theme, dict)]
     conn.execute(
         "DELETE FROM battle_themes WHERE roomid = ? AND gameindex = ? AND source = ?",
@@ -347,7 +376,24 @@ def backfill(conn):
         payload = lib.load_json(row["payload"])
         record_battle_themes(conn, row["roomid"], row["gameindex"], "protocol",
                              payload.get("themes"), stats)
+    pruned = prune_unplayed(conn)
+    if pruned:
+        stats["pruned"] = pruned
     return stats
+
+
+def prune_unplayed(conn):
+    """Убирает связи боёв без результата: черновики планов и протоколов."""
+    ensure_theme_tables(conn)
+    try:
+        cursor = conn.execute(
+            "DELETE FROM battle_themes WHERE NOT EXISTS ("
+            " SELECT 1 FROM results WHERE results.roomid = battle_themes.roomid"
+            " AND results.gameindex = battle_themes.gameindex)"
+        )
+    except sqlite3.Error:
+        return 0
+    return cursor.rowcount if cursor.rowcount > 0 else 0
 
 
 def theme_card(conn, themeid):

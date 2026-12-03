@@ -2201,6 +2201,27 @@ def record_theme_ids(conn, roomid, gameindex, source, themes):
                            roomid, gameindex, source, exc)
 
 
+def record_played_battle(conn, roomid, gameindex):
+    """Связывает темы сыгранного боя: из протокола, а если его нет — из плана.
+
+    Вызывается в момент сохранения результата: только тогда бой считается
+    сыгранным, а не черновиком раскладки.
+    """
+    if not battle_played(conn, roomid, gameindex):
+        return
+    protocol = protocol_payload(conn, roomid, gameindex)
+    themes = [theme for theme in (protocol.get("themes") or [])
+              if isinstance(theme, dict)]
+    source = "protocol"
+    if not themes:
+        payload = room_questions(conn, roomid, gameindex) or {}
+        themes = [theme for theme in (payload.get("themes") or [])
+                  if isinstance(theme, dict)]
+        source = "plan"
+    if themes:
+        record_theme_ids(conn, roomid, gameindex, source, themes)
+
+
 def battle_themes_for(conn, roomid, gameindex):
     """Темы боя: у сыгранного боя верим протоколу, иначе — плану и раскладке."""
     if battle_played(conn, roomid, gameindex):
@@ -4767,6 +4788,8 @@ def _write_game_results(conn, roomid, gameindex, rows):
             "VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
             (roomid, gameindex, row["playerid"], row["name"], row["score"], position, points),
         )
+    # Бой сыгран — только теперь его темы попадают в отчёты о прочитанном.
+    record_played_battle(conn, roomid, gameindex)
 
 
 @app.route('/gameresult/<int:roomid>', subdomain="svoyak", methods=["POST"])

@@ -603,7 +603,22 @@ class PlayedBattleTests(ReplayBase):
         finally:
             conn.close()
 
+    def link(self, gameindex):
+        """Сохранение результата: только оно делает бой сыгранным."""
+        conn = db()
+        try:
+            site.record_played_battle(conn, self.room, gameindex)
+            conn.commit()
+        finally:
+            conn.close()
+
     def test_plan_assign_gives_themes_identifiers(self):
+        # Раскладка без результата — черновик, связей нет.
+        self.assertEqual(self.theme_ids(1, "plan"), [])
+        self.play(1, ['Аня', 'Боря'], [6, 7, 8, 9, 10, 11])
+        self.play(2, ['Вова', 'Гоша'], [0, 1, 2, 3, 4, 5])
+        self.link(1)
+        self.link(2)
         first = self.theme_ids(1, "plan")
         second = self.theme_ids(2, "plan")
         self.assertEqual(len(first), 6)
@@ -613,6 +628,8 @@ class PlayedBattleTests(ReplayBase):
         self.assertEqual(set(first) & set(second), set())
 
     def test_protocol_save_gives_themes_identifiers(self):
+        self.play(2, ['Аня', 'Боря'], [0, 1, 2, 3, 4, 5])
+        self.link(2)
         response = self.holder.post(
             BASE + '/api/plan/%d/game/2/protocol' % self.room,
             json={'themes': [self.topics[index] for index in (0, 1, 2, 3, 4, 5)],
@@ -621,6 +638,22 @@ class PlayedBattleTests(ReplayBase):
         self.assertEqual(len(self.theme_ids(2, "protocol")), 6)
         # План и протокол одного боя ссылаются на разные источники.
         self.assertEqual(len(self.theme_ids(2, "plan")), 6)
+
+    def test_saving_result_links_themes(self):
+        # Боевой путь: ведущий сохраняет результат — темы попадают в связи.
+        self.save_protocol(2, [0, 1, 2, 3, 4, 5])
+        response = self.holder.post(
+            BASE + '/gameresult/%d' % self.room,
+            json={'roomid': self.room, 'gameindex': 2,
+                  'scores': [{'name': 'Аня', 'score': 10},
+                             {'name': 'Боря', 'score': 0}]})
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        self.assertEqual(len(self.theme_ids(2, "protocol")), 6)
+
+    def test_draft_battle_has_no_theme_identifiers(self):
+        # План на бой 3 составлен, но бой не играли.
+        self.assign(3, [0, 1, 2, 3, 4, 5])
+        self.assertEqual(self.theme_ids(3, "plan"), [])
 
 
 if __name__ == '__main__':
