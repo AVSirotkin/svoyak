@@ -363,7 +363,9 @@ def library_title_index(conn):
     """libraryid → названия тем пакета: {ключ: [темы]} плюс комнаты загрузки.
 
     Пакет — это запись библиотеки: у неё может быть несколько копий файла,
-    и копии бывают не идентичны, поэтому темы складываем со всех.
+    и копии бывают не идентичны, поэтому темы складываем со всех. Пакет,
+    загруженный в библиотеку и ещё не скопированный в турнир, тоже считается:
+    именно так старые бои находят свой пакет сразу после загрузки.
     """
     try:
         row = conn.execute(
@@ -372,7 +374,14 @@ def library_title_index(conn):
             " FROM packages").fetchone()
     except sqlite3.OperationalError:
         return {}
-    key = None if row is None else tuple(row)
+    try:
+        revisions = conn.execute(
+            "SELECT COUNT(*) AS total,"
+            " COALESCE(SUM(revision), 0) AS fingerprint FROM package_revisions").fetchone()
+    except sqlite3.OperationalError:
+        revisions = None
+    key = (tuple(row) if row is not None else None,
+           tuple(revisions) if revisions is not None else None)
     if _LIBRARY_TITLES_CACHE["key"] == key:
         return _LIBRARY_TITLES_CACHE["index"]
 
@@ -389,17 +398,34 @@ def library_title_index(conn):
         entry = index.setdefault(libraryid, {"name": row["name"] or "",
                                              "titles": {}, "rooms": set()})
         entry["rooms"].add(row["roomid"])
-        for theme in package_topics(row["data"]):
-            title_key = theme_title_key(theme_title(theme))
-            if not title_key:
-                continue
-            themes = entry["titles"].setdefault(title_key, [])
-            signature = theme_signature(theme)
-            if all(theme_signature(item) != signature for item in themes):
-                themes.append(theme)
+        _add_titles(entry, row["data"])
+    # Действующие ревизии библиотеки: пакет мог быть загружен без копии в турнир.
+    try:
+        revisions = conn.execute(
+            "SELECT r.libraryid, r.data FROM package_revisions r "
+            "WHERE r.revision = (SELECT MAX(revision) FROM package_revisions p "
+            "                    WHERE p.libraryid = r.libraryid)").fetchall()
+    except sqlite3.OperationalError:
+        revisions = []
+    for row in revisions:
+        entry = index.setdefault(row["libraryid"], {"name": "", "titles": {},
+                                                    "rooms": set()})
+        _add_titles(entry, row["data"])
     _LIBRARY_TITLES_CACHE["key"] = key
     _LIBRARY_TITLES_CACHE["index"] = index
     return index
+
+
+def _add_titles(entry, data):
+    """Добавляет темы пакета в индекс названий, не повторяя одинаковые."""
+    for theme in package_topics(data):
+        title_key = theme_title_key(theme_title(theme))
+        if not title_key:
+            continue
+        themes = entry["titles"].setdefault(title_key, [])
+        signature = theme_signature(theme)
+        if all(theme_signature(item) != signature for item in themes):
+            themes.append(theme)
 
 
 def ensure_battle_marks(conn):
@@ -1348,6 +1374,7 @@ def library_rows(conn, user=None, query=None, limit=200, manages=None):
                 "SELECT roomid FROM activerooms WHERE ownerid = ?", (userid,))}
         manages = managed.__contains__
     rows = []
+    counts = library_battle_counts(conn)
     for row in conn.execute(sql, params):
         libraryid = row[0]
         mine = rights.get(libraryid, {})
@@ -1367,7 +1394,9 @@ def library_rows(conn, user=None, query=None, limit=200, manages=None):
             "community": community,
             "author": row[7], "tournament": row[8], "origin_date": row[9],
             "deleted": deleted,
-            "copies": row[11], "rooms": row[12], "games": row[13],
+            "copies": row[11], "rooms": row[12],
+            # Бои считаем по состоявшимся: план, привязки тем и старые бои.
+            "games": counts.get(libraryid, int(row[13] or 0)),
             "topics": 0, "theme_names": [], "updated": "",
             "role": role,
             "host_rooms": host_rooms,
@@ -1814,7 +1843,78 @@ def library_signatures(conn, libraryid):
             signature = theme_signature(theme)
             if signature:
                 signatures.add(signature)
+    # Ревизии библиотеки: пакет без копии в турнире тоже играют.
+    try:
+        revisions = conn.execute(
+            "SELECT data FROM package_revisions WHERE libraryid = ?", (libraryid,))
+    except sqlite3.OperationalError:
+        revisions = []
+    for row in revisions:
+        for theme in package_topics(row[0]):
+            signature = theme_signature(theme)
+            if signature:
+                signatures.add(signature)
     return signatures
+
+
+def linked_battles(conn, libraryid):
+    """Бои, чьи темы привязаны к пакету: {(roomid, gameindex)}."""
+    if not (has_table(conn, "battle_themes") and has_table(conn, "package_themes")):
+        return set()
+    result = set()
+    for row in conn.execute(
+            "SELECT DISTINCT bt.roomid, bt.gameindex FROM battle_themes bt "
+            "JOIN package_themes pt ON pt.themeid = bt.themeid "
+            "WHERE pt.libraryid = ?", (libraryid,)):
+        try:
+            result.add((int(row[0]), int(row[1])))
+        except (TypeError, ValueError):
+            continue
+    return result
+
+
+def library_battle_counts(conn):
+    """libraryid → сколько разных боёв: план, привязки тем и старые бои.
+
+    Бой мог быть разложен в пульте (game_questions), привязан со страницы
+    сверки (battle_themes) или опознан по названиям (attributed_legacy).
+    Считаем объединение: один и тот же бой не должен считаться дважды.
+    """
+    battles = {}
+
+    def add(libraryid, roomid, gameindex):
+        try:
+            key = (int(roomid), int(gameindex))
+            libraryid = int(libraryid)
+        except (TypeError, ValueError):
+            return
+        battles.setdefault(libraryid, set()).add(key)
+
+    try:
+        package_library_ids = {
+            int(row[0]): int(row[1]) for row in conn.execute(
+                "SELECT packageid, libraryid FROM packages WHERE libraryid IS NOT NULL")
+        }
+    except sqlite3.OperationalError:
+        package_library_ids = {}
+    # Только состоявшиеся бои: заготовка следующего боя в счёт не идёт.
+    for layout in played_layouts(conn, strict=True):
+        packageid = layout.get("packageid")
+        if packageid is None:
+            continue
+        libraryid = package_library_ids.get(int(packageid))
+        if libraryid is None:
+            continue
+        add(libraryid, layout["roomid"], layout["gameindex"])
+    if has_table(conn, "battle_themes") and has_table(conn, "package_themes"):
+        for row in conn.execute(
+                "SELECT pt.libraryid, bt.roomid, bt.gameindex FROM battle_themes bt "
+                "JOIN package_themes pt ON pt.themeid = bt.themeid"):
+            add(row[0], row[1], row[2])
+    for (roomid, gameindex), game in attributed_legacy(conn).items():
+        for libraryid in game["libraries"]:
+            add(libraryid, roomid, gameindex)
+    return {libraryid: len(items) for libraryid, items in battles.items()}
 
 
 def library_usage(conn, libraryid, mode=EXPOSURE_HALL):
@@ -1822,19 +1922,16 @@ def library_usage(conn, libraryid, mode=EXPOSURE_HALL):
 
     Старые бои попадают сюда, только если весь набор их тем опознан как темы
     этого пакета: темой считается тема с вопросами, а не совпадение названия.
+    Бой, привязанный со страницы сверки, показываем и без опознания — связь
+    уже записана, и скрывать её от истории пакета неправильно.
     """
     signatures = library_signatures(conn, libraryid)
     marks = battle_marks(conn)
     cache = {}
     usage = []
-    for layout in sorted(played_layouts(conn, strict=True),
-                         key=lambda item: (item["roomid"], item["gameindex"]),
-                         reverse=True):
-        themes = [theme for theme in layout["themes"]
-                  if theme_signature(theme) in signatures]
-        if not themes:
-            continue
-        roomid, gameindex = layout["roomid"], layout["gameindex"]
+    seen = set()
+
+    def row(roomid, gameindex, themes, source):
         if roomid not in cache:
             timeline = room_timeline(conn, roomid)
             cache[roomid] = (timeline, game_times(conn, roomid, timeline[2]))
@@ -1845,26 +1942,51 @@ def library_usage(conn, libraryid, mode=EXPOSURE_HALL):
             "LEFT JOIN users u ON u.userid = r.ownerid "
             "LEFT JOIN venues v ON v.venueid = r.venueid WHERE r.roomid = ?", (roomid,)
         ).fetchone()
-        usage.append({
+        by_title = source == "log"
+        return {
             "roomid": roomid,
             "gameindex": gameindex,
-            "packageid": layout["packageid"],
-            "package": layout.get("package") or library_name(conn, libraryid),
-            "source": layout["source"],
+            "packageid": None,
+            "package": library_name(conn, libraryid),
+            "source": source,
             # Бой известен только по названиям тем: вопросов в его записи нет.
-            "by_title": layout["source"] == "log",
+            "by_title": by_title,
             # Пометка ведущего: "own" — привязали вручную, "foreign" — убрали.
             "marked": marks.get((roomid, gameindex), {}).get(libraryid),
             "topics": [theme_title(theme) for theme in themes],
             "theme_items": [{"title": theme_title(theme), "signature": theme_signature(theme),
-                             "by_title": layout["source"] == "log"} for theme in themes],
+                             "by_title": by_title} for theme in themes],
             "when": format_time(times.get(gameindex)),
             "date": room[0] if room else "",
             "owner": room[1] if room else None,
             "venue": room[2] if room else None,
             "listeners": [item["name"] for item in listeners],
             "late": [item["name"] for item in listeners if item["late"]],
-        })
+        }
+
+    for layout in sorted(played_layouts(conn, strict=True),
+                         key=lambda item: (item["roomid"], item["gameindex"]),
+                         reverse=True):
+        themes = [theme for theme in layout["themes"]
+                  if theme_signature(theme) in signatures]
+        if not themes:
+            continue
+        key = (layout["roomid"], layout["gameindex"])
+        seen.add(key)
+        usage.append(row(key[0], key[1], themes, layout["source"]))
+    # Бои, привязанные со страницы сверки: даже если автоматика их не
+    # опознала, их темы — темы этого пакета.
+    for roomid, gameindex in sorted(linked_battles(conn, libraryid), reverse=True):
+        if (roomid, gameindex) in seen:
+            continue
+        game = legacy_layouts(conn).get((roomid, gameindex))
+        if game is None:
+            continue
+        themes = [{"topic": title} for title in game["titles"]]
+        if not themes:
+            continue
+        seen.add((roomid, gameindex))
+        usage.append(row(roomid, gameindex, themes, "log"))
     return usage
 
 

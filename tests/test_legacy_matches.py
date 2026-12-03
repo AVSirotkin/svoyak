@@ -274,6 +274,25 @@ class ConfirmTests(LegacyBase):
         self.assertEqual(count, 6)
 
 
+class LibraryHistoryTests(LegacyBase):
+    def test_confirmed_battle_counts_in_library(self):
+        response = self.admin.post(BASE + '/api/legacy/%d/confirm' % ROOM,
+                                   json={'battles': [{'gameindex': 1, 'parts': [
+                                       {'libraryid': self.libraryid,
+                                        'positions': [0, 1, 2, 3, 4, 5]}]}]})
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        conn = db()
+        try:
+            rows = {row["libraryid"]: row
+                    for row in package_library.library_rows(conn, None)}
+            self.assertGreaterEqual(rows[self.libraryid]["games"], 1)
+            usage = package_library.library_usage(conn, self.libraryid)
+            places = {(item["roomid"], item["gameindex"]) for item in usage}
+            self.assertIn((ROOM, 1), places)
+        finally:
+            conn.close()
+
+
 class RightsTests(LegacyBase):
     def test_host_cannot_open_page(self):
         response = self.host.get(BASE + '/admin/legacy')
