@@ -268,7 +268,7 @@ def record_package_themes(conn, libraryid, revision, data, stats=None):
         themeid = resolve_theme(conn, topic, stats)
         if themeid is None:
             continue
-        _, version = _latest_version(conn, themeid)
+        version, _ = _latest_version(conn, themeid)
         conn.execute(
             "INSERT OR REPLACE INTO package_themes "
             "(libraryid, revision, position, themeid, version) VALUES (?, ?, ?, ?, ?)",
@@ -293,7 +293,7 @@ def record_battle_themes(conn, roomid, gameindex, source, themes, stats=None):
         themeid = resolve_theme(conn, theme, stats)
         if themeid is None:
             continue
-        _, version = _latest_version(conn, themeid)
+        version, _ = _latest_version(conn, themeid)
         conn.execute(
             "INSERT OR REPLACE INTO battle_themes "
             "(roomid, gameindex, source, position, themeid, version) "

@@ -143,6 +143,10 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(first["themes"], second["themes"])
         self.assertEqual(first["links"], second["links"])
         self.assertEqual(first["links"], 2)
+        versions = [row[0] for row in self.conn.execute(
+            "SELECT version FROM package_themes WHERE libraryid = 1 AND revision = 1 "
+            "ORDER BY position")]
+        self.assertEqual(versions, [1, 1])
 
     def test_backfill_walks_revisions_plans_and_protocols(self):
         self.conn.execute(
@@ -170,6 +174,7 @@ class PackageTests(unittest.TestCase):
             self.conn, 501, 1, "plan", [theme("Реки", QUESTIONS)])
         first = theme_identity.theme_card(self.conn, first_id)
         self.assertEqual(len(first["battles"]), 1)
+        self.assertEqual(first["battles"][0]["version"], 1)
         theme_identity.record_battle_themes(
             self.conn, 501, 1, "plan", [theme("Горы", other_questions("горы"))])
         card = theme_identity.theme_card(self.conn, first_id)
