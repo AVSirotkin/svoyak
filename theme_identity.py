@@ -342,28 +342,40 @@ def rebuild_questions(conn, force=False):
     return total
 
 
-def search_questions(conn, query, limit=20):
+def search_questions(conn, query, limit=20, themeids=None):
     """Поиск по вопросам: текст, ответ, комментарий, источник.
 
     Ищем только по действующим версиям тем: у правленых тем в индексе
     лежит и старая версия, но показывать её как отдельный вопрос не нужно.
+
+    themeids — какие темы человеку можно читать: пустое множество значит
+    «ничего не найдено», None — без ограничения (внутренние отчёты).
     """
     ensure_theme_tables(conn)
     query = (query or "").strip()
     if not query:
         return []
+    if themeids is not None and not themeids:
+        return []
     match = " ".join('"%s"' % part.replace('"', '""') for part in query.split())
+    sql = (
+        "SELECT q.questionid, q.themeid, q.value, q.form, q.text, q.answer,"
+        "       q.source, t.title"
+        " FROM question_fts f"
+        " JOIN question_index q ON q.questionid = f.rowid"
+        " JOIN themes t ON t.themeid = q.themeid"
+        " WHERE question_fts MATCH ?"
+        "   AND q.version = (SELECT MAX(v.version) FROM question_index v"
+        "                    WHERE v.themeid = q.themeid)")
+    params = [match]
+    if themeids is not None:
+        ids = list(themeids)
+        sql += " AND q.themeid IN (%s)" % ",".join("?" * len(ids))
+        params.extend(ids)
+    sql += " ORDER BY rank LIMIT ?"
+    params.append(limit)
     try:
-        rows = conn.execute(
-            "SELECT q.questionid, q.themeid, q.value, q.form, q.text, q.answer,"
-            "       q.source, t.title"
-            " FROM question_fts f"
-            " JOIN question_index q ON q.questionid = f.rowid"
-            " JOIN themes t ON t.themeid = q.themeid"
-            " WHERE question_fts MATCH ?"
-            "   AND q.version = (SELECT MAX(v.version) FROM question_index v"
-            "                    WHERE v.themeid = q.themeid)"
-            " ORDER BY rank LIMIT ?", (match, limit)).fetchall()
+        rows = conn.execute(sql, params).fetchall()
     except sqlite3.Error:
         return []
     return [dict(row) for row in rows]

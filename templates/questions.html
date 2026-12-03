@@ -1,0 +1,129 @@
+{% extends "base.html" %}
+
+{% block content %}
+<style>
+    .questions-form { max-width: 40rem; }
+    .questions-item { border-left: 3px solid #dee2e6; padding-left: .75rem; }
+    .questions-item + .questions-item { margin-top: 1rem; }
+    .questions-text { white-space: pre-line; }
+    .questions-meta { color: #6c757d; font-size: .875rem; }
+    .questions-answer { white-space: pre-line; }
+</style>
+
+<div class="mb-3">
+    <div class="text-muted small">Библиотека</div>
+    <h2 class="mb-1">Вопросы</h2>
+    <div class="text-muted small">
+        Поиск по вопросам пакетов, которые вам открыты: текст, ответ и где
+        тема уже игралась. Ищем по словам вопроса, ответа, комментария и
+        источника.
+    </div>
+</div>
+
+<form class="questions-form d-flex gap-2 mb-3" id="questionsForm">
+    <input class="form-control" type="search" id="questionsQuery" name="q"
+           placeholder="например: Наполеон, озеро, Пушкин" autocomplete="off">
+    <button class="btn btn-primary" type="submit">Найти</button>
+</form>
+
+<div id="questionsSummary" class="text-muted small mb-3"></div>
+<div id="questionsList"></div>
+
+<script>
+function init_page() {}
+
+function questionsNode(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+}
+
+function questionsItem(item) {
+    const box = questionsNode('div', 'questions-item');
+    const head = questionsNode('div', 'd-flex align-items-center gap-2 flex-wrap');
+    head.appendChild(questionsNode('span', 'fw-semibold', item.title || 'Без названия'));
+    if (item.value !== null && item.value !== undefined) {
+        head.appendChild(questionsNode('span', 'badge bg-light text-dark',
+            item.value));
+    }
+    if (item.form) {
+        head.appendChild(questionsNode('span', 'badge bg-light text-dark',
+            item.form));
+    }
+    if (item.plays) {
+        head.appendChild(questionsNode('span', 'badge bg-secondary',
+            'игралась: ' + item.plays));
+    }
+    box.appendChild(head);
+
+    box.appendChild(questionsNode('div', 'questions-text mt-1', item.text || ''));
+    if (item.answer) {
+        const details = questionsNode('details', 'mt-1');
+        details.appendChild(questionsNode('summary', 'questions-meta', 'ответ'));
+        details.appendChild(questionsNode('div', 'questions-answer', item.answer));
+        box.appendChild(details);
+    }
+    const meta = [];
+    if (item.packages && item.packages.length) {
+        meta.push('пакет: ' + item.packages.join(', '));
+    }
+    if (item.source) {
+        meta.push('источник: ' + item.source);
+    }
+    if (meta.length) {
+        box.appendChild(questionsNode('div', 'questions-meta mt-1',
+            meta.join(' · ')));
+    }
+    return box;
+}
+
+async function searchQuestions(query) {
+    const summary = document.getElementById('questionsSummary');
+    const list = document.getElementById('questionsList');
+    list.textContent = '';
+    if (!query || query.length < 2) {
+        summary.textContent = 'Введите хотя бы два символа.';
+        return;
+    }
+    summary.textContent = 'Ищем…';
+    try {
+        const response = await fetch('/api/questions/search?q='
+            + encodeURIComponent(query));
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.message || ('HTTP ' + response.status));
+        const items = data.items || [];
+        if (!data.visible) {
+            summary.textContent = 'Вам пока не открыт ни один пакет: вопросы '
+                + 'появятся, когда пакет станет доступен.';
+            return;
+        }
+        summary.textContent = items.length
+            ? 'Найдено: ' + items.length + '.'
+            : 'Ничего не нашлось.';
+        items.forEach(function (item) { list.appendChild(questionsItem(item)); });
+    } catch (error) {
+        summary.textContent = 'Не удалось найти: ' + (error.message || error);
+    }
+}
+
+document.getElementById('questionsForm').addEventListener('submit', function (event) {
+    event.preventDefault();
+    const query = document.getElementById('questionsQuery').value.trim();
+    const address = new URL(window.location.href);
+    if (query) {
+        address.searchParams.set('q', query);
+    } else {
+        address.searchParams.delete('q');
+    }
+    window.history.replaceState({}, '', address.toString());
+    searchQuestions(query);
+});
+
+const initial = new URL(window.location.href).searchParams.get('q') || '';
+if (initial) {
+    document.getElementById('questionsQuery').value = initial;
+    searchQuestions(initial);
+}
+</script>
+{% endblock %}

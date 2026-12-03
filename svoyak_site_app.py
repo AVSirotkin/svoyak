@@ -6246,6 +6246,92 @@ def package_library_access(conn, libraryid, user, roomid=None, manages=None):
     return package_library.package_access(conn, libraryid, user, roomid, manages)
 
 
+def visible_themeids(conn, user):
+    """Что человек вправе искать: (темы, пакеты), содержимое которых ему видно.
+
+    Вопросы лежат в темах, темы — в пакетах. Если пакет закрыт, его вопросов
+    в поиске нет вовсе: иначе поиск стал бы обходным путём к чужому пакету.
+    """
+    try:
+        rows = conn.execute(
+            "SELECT DISTINCT themeid, libraryid FROM package_themes").fetchall()
+    except sqlite3.Error:
+        return set(), set()
+    manages = lambda roomid: can_manage_room(roomid, user)
+    cache = {}
+    themes, libraries = set(), set()
+    for row in rows:
+        libraryid = row["libraryid"]
+        if libraryid not in cache:
+            access = package_library_access(conn, libraryid, user, None, manages=manages)
+            cache[libraryid] = bool(access and access["content"])
+        if cache[libraryid]:
+            themes.add(row["themeid"])
+            libraries.add(libraryid)
+    return themes, libraries
+
+
+@app.route('/questions', subdomain="svoyak")
+@login_required
+def QuestionsPage():
+    """Поиск по вопросам библиотеки: что уже спрашивали и что отвечали."""
+    return render_template("questions.html", me=current_user(), title="Вопросы")
+
+
+@app.route('/api/questions/search', subdomain="svoyak")
+@login_required
+def QuestionsSearchApi():
+    """Ищет вопросы по действующим темам — только те, что человек вправе читать."""
+    query = (request.args.get("q") or "").strip()
+    user = current_user()
+    items = []
+    conn = get_db_connection()
+    try:
+        theme_identity.ensure_theme_tables(conn)
+        themes, libraries = visible_themeids(conn, user)
+        rows = []
+        if len(query) >= 2:
+            rows = theme_identity.search_questions(conn, query, 50, themeids=themes)
+        if rows:
+            ids = [row["themeid"] for row in rows]
+            marks = ",".join("?" * len(ids))
+            stats = {}
+            try:
+                for row in conn.execute(
+                        "SELECT themeid, plays, packages FROM theme_stats "
+                        "WHERE themeid IN (%s)" % marks, ids):
+                    stats[row[0]] = {"plays": row[1], "packages": row[2]}
+            except sqlite3.Error:
+                pass
+            names = {}
+            for row in conn.execute(
+                    "SELECT pt.themeid, pt.libraryid, l.name FROM package_themes pt "
+                    "JOIN package_library l ON l.libraryid = pt.libraryid "
+                    "WHERE pt.themeid IN (%s) ORDER BY l.libraryid" % marks, ids):
+                if row[1] in libraries:
+                    names.setdefault(row[0], []).append(
+                        row[2] or "пакет %s" % row[1])
+            for row in rows:
+                themeid = row["themeid"]
+                items.append({
+                    "themeid": themeid,
+                    "title": row["title"],
+                    "value": row["value"],
+                    "form": row["form"],
+                    "text": row["text"],
+                    "answer": row["answer"],
+                    "source": row["source"],
+                    "plays": stats.get(themeid, {}).get("plays", 0),
+                    "packages": names.get(themeid, []),
+                })
+    finally:
+        conn.close()
+    return app.response_class(
+        json.dumps({"query": query, "items": items, "visible": len(themes)},
+                   ensure_ascii=False),
+        mimetype="application/json")
+
+
 @app.route('/packages', subdomain="svoyak")
 @login_required
 def PackagesPage():

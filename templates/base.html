@@ -13,6 +13,7 @@
         {% if current_user %}
           <a href="/my">Мои площадки</a>
           <a href="/packages">Пакеты</a>
+          <a href="/questions">Вопросы</a>
           {% if current_user.role == 'администратор' %}<a href="/admin">Админка</a>{% endif %}
           <a href="/profile">{{ current_user.name }}</a>
           <span>· {{ current_user.role }}</span>
