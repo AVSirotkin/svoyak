@@ -14,9 +14,11 @@
     <h2 class="mb-1">Старые бои</h2>
     <div class="text-muted small">
         Бои, сыгранные до библиотеки: в них сохранились только названия тем.
-        Пакет ищем по совпадению названий — если все темы боя нашлись в одном
-        пакете на разных позициях, предлагаем связать. Подтверждение записывает
-        связи: темы начинают считаться прочитанными.
+        Пакет ищем по совпадению названий — если все темы боя нашлись в
+        библиотеке на разных позициях, предлагаем связать. Бой мог собирать из
+        нескольких пакетов: тогда у него будет несколько частей, по одной на
+        пакет. Подтверждение записывает связи в порядке боя: темы начинают
+        считаться прочитанными.
     </div>
 </div>
 
@@ -81,9 +83,20 @@ function renderRoom(room) {
     room.battles.forEach(function (item) {
         const row = legacyNode('tr');
         row.appendChild(legacyNode('td', 'legacy-num', item.gameindex));
-        row.appendChild(legacyNode('td', '', item.ready ? (item.package || '—') : '—'));
-        row.appendChild(legacyNode('td', 'legacy-positions',
-            item.ready ? ((item.positions || []).join(', ') || '—') : '—'));
+        const packages = legacyNode('td');
+        const positions = legacyNode('td', 'legacy-positions');
+        if (item.ready) {
+            (item.parts || []).forEach(function (part) {
+                packages.appendChild(legacyNode('div', '', part.package || '—'));
+                positions.appendChild(legacyNode('div', '',
+                    (part.positions || []).join(', ')));
+            });
+        } else {
+            packages.textContent = '—';
+            positions.textContent = '—';
+        }
+        row.appendChild(packages);
+        row.appendChild(positions);
         const themes = legacyNode('td');
         if (item.missing && item.missing.length) {
             themes.appendChild(legacyNode('span', 'legacy-missing',
@@ -92,7 +105,7 @@ function renderRoom(room) {
                 item.missing.join(' · ')));
         } else {
             themes.appendChild(legacyNode('span', 'legacy-ok',
-                'все ' + item.titles.length + ' тем в пакете'));
+                'все ' + item.titles.length + ' тем найдены'));
         }
         row.appendChild(themes);
         const status = legacyNode('td');
@@ -139,7 +152,7 @@ async function loadLegacy() {
 
 async function confirmRoom(room, button) {
     const battles = legacyBattles(room).map(function (item) {
-        return {gameindex: item.gameindex, positions: item.positions};
+        return {gameindex: item.gameindex, parts: item.parts};
     });
     if (!battles.length) return;
     button.disabled = true;

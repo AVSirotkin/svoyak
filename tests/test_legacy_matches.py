@@ -139,8 +139,33 @@ class SuggestionTests(LegacyBase):
         self.assertEqual(len(rooms), 1, rooms)
         battle = rooms[0]['battles'][0]
         self.assertTrue(battle['ready'])
-        self.assertEqual(battle['positions'], [0, 1, 2, 3, 4, 5])
+        self.assertEqual(battle['parts'], [{'libraryid': self.libraryid,
+                                            'package': 'Старый пакет ' + self.suffix,
+                                            'positions': [0, 1, 2, 3, 4, 5]}])
         self.assertEqual(rooms[0]['coverage'], 1.0)
+
+    def test_battle_from_two_packages(self):
+        second = self.upload(['Вторая %s %s' % (self.suffix, index)
+                              for index in range(2)])
+        self.assertEqual(second, self.libraryid + 1)
+        conn = db()
+        conn.execute("DELETE FROM log WHERE roomid = ?", (ROOM,))
+        conn.execute("INSERT INTO log (date, roomid, event, data) VALUES (?, ?, ?, ?)",
+                     ('Wed Nov 19 20:00:00 2020', ROOM, 'save game result',
+                      legacy_row(1, [self.titles[0], self.titles[1],
+                                     'Вторая %s 0' % self.suffix,
+                                     self.titles[2],
+                                     'Вторая %s 1' % self.suffix,
+                                     self.titles[3]])))
+        conn.commit()
+        conn.close()
+        rooms = self.suggest()
+        battle = rooms[0]['battles'][0]
+        self.assertTrue(battle['ready'], battle)
+        self.assertEqual([part['libraryid'] for part in battle['parts']],
+                         [self.libraryid, second])
+        self.assertEqual([part['positions'] for part in battle['parts']],
+                         [[0, 1, 2, 3], [0, 1]])
 
     def test_battle_without_package_is_not_ready(self):
         conn = db()
@@ -165,8 +190,8 @@ class ConfirmTests(LegacyBase):
                                json={'battles': battles})
 
     def test_confirm_writes_legacy_links(self):
-        response = self.confirm([{'gameindex': 1,
-                                  'positions': [0, 1, 2, 3, 4, 5]}])
+        response = self.confirm([{'gameindex': 1, 'parts': [
+            {'libraryid': self.libraryid, 'positions': [0, 1, 2, 3, 4, 5]}]}])
         self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
         body = json.loads(response.get_data(as_text=True))
         self.assertEqual(body['links'], 6)
@@ -185,9 +210,45 @@ class ConfirmTests(LegacyBase):
         finally:
             conn.close()
 
+    def test_confirm_writes_two_packages_in_battle_order(self):
+        second = self.upload(['Вторая %s %s' % (self.suffix, index)
+                              for index in range(2)])
+        conn = db()
+        conn.execute("DELETE FROM log WHERE roomid = ?", (ROOM,))
+        conn.execute("INSERT INTO log (date, roomid, event, data) VALUES (?, ?, ?, ?)",
+                     ('Wed Nov 19 20:00:00 2020', ROOM, 'save game result',
+                      legacy_row(1, [self.titles[0], 'Вторая %s 0' % self.suffix,
+                                     self.titles[1], 'Вторая %s 1' % self.suffix])))
+        conn.commit()
+        conn.close()
+        response = self.confirm([{'gameindex': 1, 'parts': [
+            {'libraryid': self.libraryid, 'positions': [0, 1]},
+            {'libraryid': second, 'positions': [0, 1]}]}])
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        self.assertEqual(json.loads(response.get_data(as_text=True))['links'], 4)
+        conn = db()
+        try:
+            rows = conn.execute(
+                "SELECT position, themeid FROM battle_themes "
+                "WHERE roomid = ? AND gameindex = 1 AND source = 'legacy' "
+                "ORDER BY position", (ROOM,)).fetchall()
+            self.assertEqual([row['position'] for row in rows], [0, 1, 2, 3])
+            # Порядок боя: темы идут через пакет — первый, второй, первый, второй.
+            expected = []
+            for libraryid, position in ((self.libraryid, 0), (second, 0),
+                                        (self.libraryid, 1), (second, 1)):
+                expected.append(conn.execute(
+                    "SELECT themeid FROM package_themes WHERE libraryid = ? "
+                    "AND revision = 1 AND position = ?",
+                    (libraryid, position)).fetchone()[0])
+            self.assertEqual([row['themeid'] for row in rows], expected)
+            self.assertEqual(len(set(expected)), 4)
+        finally:
+            conn.close()
+
     def test_confirm_rejects_other_positions(self):
-        response = self.confirm([{'gameindex': 1,
-                                  'positions': [0, 1, 2, 3, 4, 6]}])
+        response = self.confirm([{'gameindex': 1, 'parts': [
+            {'libraryid': self.libraryid, 'positions': [0, 1, 2, 3, 4, 6]}]}])
         self.assertEqual(response.status_code, 400, response.get_data(as_text=True))
         conn = db()
         try:
@@ -198,8 +259,10 @@ class ConfirmTests(LegacyBase):
         self.assertEqual(count, 0)
 
     def test_confirm_is_idempotent(self):
-        first = self.confirm([{'gameindex': 1, 'positions': [0, 1, 2, 3, 4, 5]}])
-        second = self.confirm([{'gameindex': 1, 'positions': [0, 1, 2, 3, 4, 5]}])
+        payload = [{'gameindex': 1, 'parts': [
+            {'libraryid': self.libraryid, 'positions': [0, 1, 2, 3, 4, 5]}]}]
+        first = self.confirm(payload)
+        second = self.confirm(payload)
         self.assertEqual(first.status_code, 200)
         self.assertEqual(second.status_code, 200)
         conn = db()
@@ -226,8 +289,9 @@ class RightsTests(LegacyBase):
         response = self.host.get(BASE + '/api/legacy/suggest')
         self.assertEqual(response.status_code, 403)
         response = self.host.post(BASE + '/api/legacy/%d/confirm' % ROOM,
-                                  json={'battles': [{'gameindex': 1,
-                                                     'positions': [0, 1, 2, 3, 4, 5]}]})
+                                  json={'battles': [{'gameindex': 1, 'parts': [
+                                      {'libraryid': self.libraryid,
+                                       'positions': [0, 1, 2, 3, 4, 5]}]}]})
         self.assertEqual(response.status_code, 403)
 
     def test_admin_sees_page(self):
