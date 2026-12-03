@@ -594,6 +594,34 @@ class PlayedBattleTests(ReplayBase):
         self.assertEqual([item['gameindex'] for item in data['replays']], [1])
         self.assertIn("Тема 1 %s" % self.suffix, data['replays'][0]['titles'])
 
+    def theme_ids(self, gameindex, source):
+        conn = db()
+        try:
+            return [row[0] for row in conn.execute(
+                "SELECT themeid FROM battle_themes WHERE roomid = ? AND gameindex = ? "
+                "AND source = ? ORDER BY position", (self.room, gameindex, source))]
+        finally:
+            conn.close()
+
+    def test_plan_assign_gives_themes_identifiers(self):
+        first = self.theme_ids(1, "plan")
+        second = self.theme_ids(2, "plan")
+        self.assertEqual(len(first), 6)
+        self.assertEqual(len(set(first)), 6)
+        self.assertEqual(len(set(second)), 6)
+        # Разные темы разных боёв — разные идентификаторы.
+        self.assertEqual(set(first) & set(second), set())
+
+    def test_protocol_save_gives_themes_identifiers(self):
+        response = self.holder.post(
+            BASE + '/api/plan/%d/game/2/protocol' % self.room,
+            json={'themes': [self.topics[index] for index in (0, 1, 2, 3, 4, 5)],
+                  'marks': {'0:1': 'plus'}, 'players': [{'name': 'Аня', 'place': 1}]})
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        self.assertEqual(len(self.theme_ids(2, "protocol")), 6)
+        # План и протокол одного боя ссылаются на разные источники.
+        self.assertEqual(len(self.theme_ids(2, "plan")), 6)
+
 
 if __name__ == '__main__':
     unittest.main()

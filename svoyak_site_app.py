@@ -12,6 +12,7 @@ import tournament_plan
 import telegram_link
 import site_admin
 import package_library
+import theme_identity
 import secrets
 import hmac
 import pandas as pd
@@ -2187,6 +2188,19 @@ def battle_played(conn, roomid, gameindex):
     return row is not None
 
 
+def record_theme_ids(conn, roomid, gameindex, source, themes):
+    """Темы боя получают идентификаторы.
+
+    Сбой опознания не должен ломать сохранение плана или протокола: идентификаторы
+    — надстройка, а тексты к этому моменту уже записаны.
+    """
+    try:
+        theme_identity.record_battle_themes(conn, roomid, gameindex, source, themes)
+    except sqlite3.Error as exc:
+        app.logger.warning("темы боя %s:%s (%s) не связаны: %s",
+                           roomid, gameindex, source, exc)
+
+
 def battle_themes_for(conn, roomid, gameindex):
     """Темы боя: у сыгранного боя верим протоколу, иначе — плану и раскладке."""
     if battle_played(conn, roomid, gameindex):
@@ -2774,6 +2788,7 @@ def PlanQuestionsSave(roomid):
                 "DELETE FROM game_questions WHERE roomid = ? AND gameindex = ?",
                 (roomid, gameindex),
             )
+            record_theme_ids(conn, roomid, gameindex, "plan", [])
             log_game_events(roomid, "questions cleared", {"gameindex": gameindex}, conn=conn)
             conn.execute("COMMIT")
             return json.dumps({"status": "ok", "gameindex": gameindex, "themes": []},
@@ -2839,6 +2854,7 @@ def PlanQuestionsSave(roomid):
             "VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)",
             (roomid, gameindex, packageid, json.dumps(payload, ensure_ascii=False)),
         )
+        record_theme_ids(conn, roomid, gameindex, "plan", chosen)
         log_game_events(
             roomid, "questions assigned",
             {"gameindex": gameindex, "packageid": packageid,
@@ -3081,6 +3097,8 @@ def PlanProtocolRestore(roomid, gameindex):
                 (snapshot["payload"], user["name"] if user else None,
                  (current["revision"] or 0) + 1, roomid, gameindex),
             )
+        restored = package_library.load_json(snapshot["payload"])
+        record_theme_ids(conn, roomid, gameindex, "protocol", restored.get("themes"))
         log_game_events(
             roomid, "protocol restored",
             {"gameindex": gameindex, "snapshot": snapshot_id,
@@ -3235,6 +3253,9 @@ def PlanProtocolConflictChoose(roomid, gameindex, conflict_id):
                     (row["payload"], author, (current["revision"] or 0) + 1,
                      roomid, gameindex),
                 )
+            chosen_payload = package_library.load_json(row["payload"])
+            record_theme_ids(conn, roomid, gameindex, "protocol",
+                             chosen_payload.get("themes"))
         conn.execute(
             "UPDATE game_protocol_conflicts SET status = ?, resolved_at = CURRENT_TIMESTAMP, "
             "resolved_by = ? WHERE id = ?",
@@ -3312,6 +3333,7 @@ def PlanGameProtocol(roomid, gameindex):
                 "DELETE FROM game_protocols WHERE roomid = ? AND gameindex = ?",
                 (roomid, gameindex),
             )
+            record_theme_ids(conn, roomid, gameindex, "protocol", [])
             if existed:
                 log_game_events(
                     roomid, "protocol cleared",
@@ -3436,6 +3458,7 @@ def PlanGameProtocol(roomid, gameindex):
                     roomid, "protocol themes kept",
                     {"gameindex": gameindex, "by": author}, conn=conn)
 
+        record_theme_ids(conn, roomid, gameindex, "protocol", themes)
         payload = {
             "v": 2,
             "themes": themes,
@@ -3687,7 +3710,7 @@ def PlanSaveGame(roomid, gameindex):
 
 
 def ensure_schema():
-    """Создаёт индексы. Не падает, если в данных ещё есть дубли."""
+    """Создаёт индексы и собирает идентификаторы тем. Не падает на дублях."""
     conn = get_db_connection()
     try:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_results_room_game ON results(roomid, gameindex)")
@@ -3708,6 +3731,14 @@ def ensure_schema():
                 print(f"WARNING: {name} not created: duplicate rows still in data")
             except sqlite3.OperationalError as exc:
                 print(f"WARNING: {name} not created: {exc}")
+        # Идентификаторы тем: разовая сборка из ревизий, планов и протоколов.
+        # Дальше ревизии и бои догоняются сами при сохранении.
+        try:
+            theme_identity.ensure_theme_tables(conn)
+            theme_identity.backfill(conn)
+            conn.commit()
+        except sqlite3.Error as exc:
+            print(f"WARNING: темы не собраны: {exc}")
     finally:
         conn.close()
 

@@ -569,6 +569,12 @@ def ensure_library(conn):
     return changed
 
 
+def _theme_identity():
+    """Модуль идентификаторов тем; импорт отложенный — он сам зовёт библиотеку."""
+    import theme_identity
+    return theme_identity
+
+
 def ensure_rights(conn):
     """Таблица прав и раздача правообладателей уже существующим пакетам."""
     conn.execute(
@@ -667,6 +673,10 @@ def ensure_revisions(conn):
             "UPDATE package_library SET revision = 1, hash = ? WHERE libraryid = ?",
             (digest, row[0]),
         )
+        try:
+            _theme_identity().record_package_themes(conn, row[0], 1, copy[0])
+        except sqlite3.Error:
+            pass
         changed = True
     return changed
 
@@ -1249,6 +1259,12 @@ def add_revision(conn, libraryid, data, note=None, created_by=None, name=None,
     conn.execute(
         "UPDATE package_library SET %s WHERE libraryid = ?" % ", ".join(fields), params
     )
+    # Темы новой ревизии получают идентификаторы: правка текста становится
+    # новой версией той же темы, а не новой темой.
+    try:
+        _theme_identity().record_package_themes(conn, libraryid, revision, data)
+    except sqlite3.Error:
+        pass
     return revision
 
 
@@ -1273,6 +1289,10 @@ def create_package(conn, name, data, ownerid, author_name=None, tournament=None,
     )
     if ownerid:
         grant_package_right(conn, libraryid, ownerid, ROLE_HOLDER, SCOPE_ALL, ownerid)
+    try:
+        _theme_identity().record_package_themes(conn, libraryid, 1, data)
+    except sqlite3.Error:
+        pass
     return libraryid
 
 
