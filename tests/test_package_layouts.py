@@ -317,5 +317,79 @@ class PlanAndConsoleTests(LayoutBase):
                           for number in (3, 4, 7, 8, 11, 12)])
 
 
+class PlanResetTests(LayoutBase):
+    """Сброс плана комнаты и раскладка со пропуском первых боёв пакета."""
+
+    def planned(self):
+        conn = db()
+        try:
+            return {int(row["gameindex"]) for row in conn.execute(
+                "SELECT gameindex FROM game_questions WHERE roomid = ?", (self.room,))}
+        finally:
+            conn.close()
+
+    def test_reset_clears_all_planned_battles(self):
+        packageid = self.take_to_room()
+        self.assign(packageid, 1, [0, 2, 4, 6, 8, 10])
+        self.assign(packageid, 2, [1, 3, 5, 7, 9, 11])
+        self.assertEqual(self.planned(), {1, 2})
+        response = self.holder.post(BASE + '/api/plan/%d/reset' % self.room, json={})
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        body = json.loads(response.get_data(as_text=True))
+        self.assertEqual(body['status'], 'ok')
+        self.assertEqual(body['cleared'], 2)
+        self.assertEqual(sorted(body['games']), [1, 2])
+        self.assertEqual(self.planned(), set())
+
+    def test_reset_keeps_played_battles(self):
+        packageid = self.take_to_room()
+        self.assign(packageid, 1, [0, 2, 4, 6, 8, 10])
+        self.assign(packageid, 2, [1, 3, 5, 7, 9, 11])
+        conn = db()
+        try:
+            conn.execute(
+                "INSERT INTO results (roomid, gameindex, playerid, name, score, position) "
+                "VALUES (?, ?, ?, ?, ?, ?)", (self.room, 1, 1, 'Игрок', 10, 1))
+            conn.commit()
+        finally:
+            conn.close()
+        response = self.holder.post(BASE + '/api/plan/%d/reset' % self.room, json={})
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        body = json.loads(response.get_data(as_text=True))
+        self.assertEqual(body['skipped'], [1], body)
+        self.assertEqual(body['games'], [2], body)
+        # Сыгранный бой остаётся со своими темами, второй очищен.
+        self.assertEqual(self.planned(), {1})
+
+    def test_stranger_cannot_reset_plan(self):
+        self.take_to_room()
+        response = self.other.post(BASE + '/api/plan/%d/reset' % self.room, json={})
+        self.assertEqual(response.status_code, 403, response.get_data(as_text=True))
+
+    def test_reset_on_closed_room_is_refused(self):
+        self.take_to_room()
+        conn = db()
+        try:
+            conn.execute("UPDATE activerooms SET finished = 1 WHERE roomid = ?",
+                         (self.room,))
+            conn.commit()
+        finally:
+            conn.close()
+        response = self.holder.post(BASE + '/api/plan/%d/reset' % self.room, json={})
+        self.assertEqual(response.status_code, 409, response.get_data(as_text=True))
+        body = json.loads(response.get_data(as_text=True))
+        self.assertTrue(body.get('locked'), body)
+
+    def test_page_has_skip_and_reset_controls(self):
+        self.take_to_room()
+        page = self.holder.get(BASE + '/plan/%d/questions' % self.room)
+        text = page.get_data(as_text=True)
+        self.assertEqual(page.status_code, 200)
+        self.assertIn('id="spread-skip"', text)
+        self.assertIn('id="reset-plan"', text)
+        self.assertIn('function resetPlan', text)
+        self.assertIn('function updateSpreadHint', text)
+
+
 if __name__ == '__main__':
     unittest.main()

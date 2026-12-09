@@ -3002,6 +3002,72 @@ def PlanQuestionsSave(roomid):
     }, ensure_ascii=False)
 
 
+@app.route('/api/plan/<int:roomid>/reset', subdomain="svoyak", methods=["POST"])
+@api_login_or_open_room
+def PlanReset(roomid):
+    """Снимает весь план комнаты: раскладку по боям, кроме сыгранных.
+
+    Сыгранные бои не трогаем: их темы — то, что читали за столом. Бои, уже
+    начатые по протоколу, тоже пропускаем — протокол живёт своей жизнью,
+    и стирать его ради раскладки нельзя.
+    """
+    if not can_manage_room(roomid):
+        return json.dumps(
+            {"status": "error", "message": "Нет прав на эту комнату"}, ensure_ascii=False
+        ), 403
+
+    ensure_tournament_tables()
+    user = current_user()
+    conn = get_tx_connection()
+    cleared, skipped, started = [], [], []
+    try:
+        planned = [int(row["gameindex"]) for row in conn.execute(
+            "SELECT gameindex FROM game_questions WHERE roomid = ?", (roomid,))]
+        protocols = set()
+        try:
+            protocols = {int(row["gameindex"]) for row in conn.execute(
+                "SELECT gameindex FROM game_protocols WHERE roomid = ?", (roomid,))}
+        except sqlite3.Error:
+            protocols = set()
+
+        conn.execute("BEGIN IMMEDIATE")
+        for gameindex in planned:
+            if battle_played(conn, roomid, gameindex):
+                skipped.append(gameindex)
+                continue
+            conn.execute(
+                "DELETE FROM game_questions WHERE roomid = ? AND gameindex = ?",
+                (roomid, gameindex),
+            )
+            record_theme_ids(conn, roomid, gameindex, "plan", [])
+            if gameindex in protocols:
+                started.append(gameindex)
+            cleared.append(gameindex)
+        if cleared:
+            log_game_events(
+                roomid, "plan cleared",
+                {"games": cleared, "by": user["name"] if user else None},
+                conn=conn,
+            )
+        conn.execute("COMMIT")
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        conn.close()
+
+    return json.dumps({
+        "status": "ok",
+        "cleared": len(cleared),
+        "games": cleared,
+        "skipped": skipped,
+        "started": started,
+    }, ensure_ascii=False)
+
+
 def protocol_state(payload):
     """Содержание протокола без служебных пометок о том, кто его писал.
 

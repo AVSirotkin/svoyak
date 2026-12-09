@@ -93,11 +93,22 @@
                     <input class="form-control form-control-sm" id="spread-from" type="number"
                            min="1" value="{{ spread_from }}" style="width: 5rem">
                 </div>
+                <div>
+                    <label class="form-label small mb-1" title="Сколько первых боёв пакета
+                        пропустить: они уже игрались раньше">пропустить боёв</label>
+                    <input class="form-control form-control-sm" id="spread-skip"
+                           type="number" min="0" value="0" style="width: 6rem">
+                </div>
                 <button class="btn btn-sm btn-primary" id="spread-go" type="button"
-                        onclick="spreadPackage()">Разложить</button>
+                        onclick="spreadPackage()"
+                        {% if room_locked %}disabled title="Турнир закрыт"{% endif %}>Разложить</button>
+                <button class="btn btn-sm btn-outline-danger" id="reset-plan" type="button"
+                        onclick="resetPlan()"
+                        {% if room_locked %}disabled title="Турнир закрыт"{% endif %}>Сбросить весь план</button>
             </div>
         </div>
         <div class="small mt-2" id="spread-status"></div>
+        <div class="small mt-1 text-muted" id="spread-hint"></div>
     </div>
 </div>
 {% endif %}
@@ -236,6 +247,15 @@
         if (select && packages.length === 1) {
             select.value = packages[0];
             fillSpreadLayouts();
+        }
+        // Подсказка о том, какие темы попадут в бой при пропуске боёв пакета.
+        ['spread-from', 'spread-skip'].forEach((id) => {
+            const input = document.getElementById(id);
+            if (input) input.addEventListener('input', updateSpreadHint);
+        });
+        const layoutSelect = document.getElementById('spread-layout');
+        if (layoutSelect) {
+            layoutSelect.addEventListener('change', updateSpreadHint);
         }
     }
 
@@ -457,6 +477,50 @@
             select.appendChild(group);
         }
         select.disabled = false;
+        updateSpreadHint();
+    }
+
+    // Номера тем раскладки в пакете (с единицы): по ним видно, что именно
+    // попадёт в бой, когда первые бои пакета пропускают.
+    function themeRange(parts, index) {
+        let offset = 0;
+        for (let number = 0; number < index && number < parts.length; number++) {
+            offset += (parts[number] || []).length;
+        }
+        const size = ((parts[index] || []).length) || 0;
+        if (!size) return '—';
+        return offset + 1 + '–' + (offset + size);
+    }
+
+    function updateSpreadHint() {
+        const hint = document.getElementById('spread-hint');
+        if (!hint) return;
+        const select = document.getElementById('spread-layout');
+        const option = select && select.options[select.selectedIndex];
+        let parts = [];
+        try {
+            parts = JSON.parse((option && option.dataset.parts) || '[]');
+        } catch (error) {
+            parts = [];
+        }
+        if (!parts.length) {
+            hint.textContent = '';
+            return;
+        }
+        const skipInput = document.getElementById('spread-skip');
+        if (skipInput) skipInput.max = String(Math.max(0, parts.length - 1));
+        const from = Math.max(1, Number(document.getElementById('spread-from').value) || 1);
+        const skip = Math.max(0, Math.min(parts.length - 1,
+            Number(document.getElementById('spread-skip').value) || 0));
+        const left = parts.slice(skip);
+        let text = `В раскладке ${parts.length} боёв`;
+        if (skip) text += `, первые ${skip} пропускаем`;
+        text += `: на бой ${from} пойдут темы ${themeRange(parts, skip)}`;
+        if (left.length > 1) {
+            text += `, на бой ${from + 1} — ${themeRange(parts, skip + 1)}`;
+        }
+        if (left.length > 2) text += ', …';
+        hint.textContent = text + '.';
     }
 
     async function spreadPackage() {
@@ -474,14 +538,23 @@
             status.textContent = 'Выберите раскладку.';
             return;
         }
-        let parts = [];
+        let allParts = [];
         try {
-            parts = JSON.parse(option.dataset.parts || '[]');
+            allParts = JSON.parse(option.dataset.parts || '[]');
         } catch (error) {
-            parts = [];
+            allParts = [];
         }
-        if (!parts.length) {
+        if (!allParts.length) {
             status.textContent = 'В этой раскладке нет боёв.';
+            return;
+        }
+        // Пропускаем первые бои пакета: они уже игрались раньше, и в комнату
+        // должны пойти следующие темы подряд.
+        const skip = Math.max(0, Math.min(allParts.length - 1,
+            Number(document.getElementById('spread-skip').value) || 0));
+        const parts = allParts.slice(skip);
+        if (!parts.length) {
+            status.textContent = 'Пропущены все бои раскладки — уменьшите пропуск.';
             return;
         }
 
@@ -498,7 +571,10 @@
             status.textContent = 'Эти бои уже разложены — начните с другого боя.';
             return;
         }
-        if (!confirm(`Разложить «${option.dataset.name}»: ${free.length} боёв, начиная с боя ${from}?`)) {
+        const first = themeRange(parts, 0);
+        if (!confirm(`Разложить «${option.dataset.name}»: ${free.length} боёв, начиная с боя ${from}` +
+                (skip ? `, первые ${skip} боёв пакета пропускаем (первый бой получит темы ${first})` : '') +
+                '?')) {
             return;
         }
 
@@ -518,7 +594,7 @@
                     headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
                     body: JSON.stringify({
                         gameindex: gameindex, packageid: packageid, themes: parts[index],
-                        layoutid: layoutid, part: index, force: true, ack_heard: true
+                        layoutid: layoutid, part: skip + index, force: true, ack_heard: true
                     })
                 });
                 const data = await response.json().catch(() => ({}));
@@ -538,6 +614,40 @@
             (problems.length ? ' ' + problems.join('; ') : '');
         if (!problems.length) {
             document.location.reload();
+        }
+    }
+
+    // Снять весь план комнаты: темы всех боёв, кроме сыгранных.
+    async function resetPlan() {
+        if (!confirm('Снять весь план комнаты: темы всех боёв, кроме сыгранных? ' +
+                'Раскладку потом можно разложить заново.')) {
+            return;
+        }
+        const button = document.getElementById('reset-plan');
+        const status = document.getElementById('spread-status');
+        button.disabled = true;
+        try {
+            const response = await fetch('/api/plan/' + ROOMID + '/reset', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
+                body: '{}'
+            });
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok || data.status !== 'ok') {
+                throw new Error(data.message || ('HTTP ' + response.status));
+            }
+            let text = `План снят: боёв ${data.cleared}.`;
+            if (data.skipped && data.skipped.length) {
+                text += ` Сыграны и остались как были: ${data.skipped.join(', ')}.`;
+            }
+            if (data.started && data.started.length) {
+                text += ` Шли по протоколу: ${data.started.join(', ')}.`;
+            }
+            status.textContent = text;
+            setTimeout(() => document.location.reload(), 900);
+        } catch (error) {
+            button.disabled = false;
+            status.textContent = 'Не удалось сбросить план: ' + (error.message || error);
         }
     }
 
