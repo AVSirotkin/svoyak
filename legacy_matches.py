@@ -73,23 +73,23 @@ def _played(conn):
 
 
 def _linked(conn):
-    """Что уже связано: идентификаторы тем по боям.
+    """Что уже связано: {(комната, бой): [{"position", "themeid"}, …]}.
 
-    Возвращает {(комната, бой): [themeid, …]} в порядке позиций боя. Считать
-    «бой связан» по одному факту наличия связей нельзя: связей может быть
-    меньше, чем тем в записи боя, и тогда страница сверки молча теряла бой.
+    Позиции боя важны сами по себе: если две темы боя записаны одним themeid,
+    бой всё равно связан по обеим позициям, и страница не должна терять одну
+    из них.
     """
     try:
         rows = list(conn.execute(
-            "SELECT roomid, gameindex, themeid, MIN(position) AS first "
-            "FROM battle_themes GROUP BY roomid, gameindex, themeid "
-            "ORDER BY roomid, CAST(gameindex AS INTEGER), first"))
+            "SELECT roomid, gameindex, position, themeid FROM battle_themes "
+            "ORDER BY roomid, CAST(gameindex AS INTEGER), position"))
     except sqlite3.Error:
         return {}
     linked = {}
     for row in rows:
         key = (row["roomid"], str(row["gameindex"]))
-        linked.setdefault(key, []).append(row["themeid"])
+        linked.setdefault(key, []).append({"position": row["position"],
+                                           "themeid": row["themeid"]})
     return linked
 
 
@@ -213,6 +213,44 @@ def _assign_with_primary(titles, by_package, primary):
     }
 
 
+def _current(row, place_by_id):
+    """Где стоит связь боя: позиция боя и место темы в библиотеке."""
+    place = place_by_id.get(row["themeid"]) or {}
+    return {
+        "position": row["position"],
+        "themeid": row["themeid"],
+        "title": place.get("title") or "",
+        "package": place.get("package") or "",
+        "libraryid": place.get("libraryid"),
+        "place": place.get("position"),
+    }
+
+
+def _catalog(assignment, catalog_by_library):
+    """Все темы пакетов боя: из чего администратор выбирает вручную.
+
+    Подсказка ищет тему по названию, а название могло измениться или
+    отличаться. Тогда ведущий может указать позицию сам, поэтому в списке
+    лежат все темы пакета, а не только совпавшие.
+    """
+    entries = []
+    seen = set()
+    for part in assignment["parts"]:
+        places = catalog_by_library.get(part["libraryid"]) or {}
+        for position in sorted(places):
+            place = places[position]
+            pair = (place["libraryid"], place["position"])
+            if pair in seen:
+                continue
+            seen.add(pair)
+            entries.append({"libraryid": place["libraryid"],
+                            "package": place["package"],
+                            "position": place["position"],
+                            "title": place["title"],
+                            "themeid": place["themeid"]})
+    return entries
+
+
 def suggest(conn, include_linked=False, room=None):
     """Комнаты, где есть несыгранные связи: по боям — пакет и позиции.
 
@@ -227,10 +265,13 @@ def suggest(conn, include_linked=False, room=None):
     index = library_index(conn)
     by_place = {}
     place_by_id = {}
+    catalog_by_library = {}
     for places in index.values():
         for place in places:
             by_place[(place["libraryid"], place["position"])] = place["themeid"]
             place_by_id.setdefault(place["themeid"], place)
+            catalog_by_library.setdefault(place["libraryid"], {}).setdefault(
+                place["position"], place)
     layouts = lib.legacy_layouts(conn)
     played = _played(conn)
     linked = _linked(conn)
@@ -253,22 +294,18 @@ def suggest(conn, include_linked=False, room=None):
         if not titles:
             continue
         entry = linked.get((roomid, str(gameindex))) or []
-        # Сверяем по идентификаторам тем, а не по названию: у темы могло
-        # смениться название, а связь при этом верная.
-        covered = list(entry)
+        by_position = {row["position"]: row["themeid"] for row in entry}
+        themeids = [row["themeid"] for row in entry]
+        # Сверяем по позициям боя, а не по «сколько разных themeid набралось»:
+        # две темы боя могут указывать на одну тему пакета (одноимённые), и
+        # связь при этом стоит на месте.
         unlinked = []
-        for title in titles:
+        for number, title in enumerate(titles):
+            themeid = by_position.get(number)
             key = lib.theme_title_key(title)
             candidates = {place["themeid"] for place in index.get(key) or []}
-            found = None
-            for number, themeid in enumerate(covered):
-                if themeid in candidates:
-                    found = number
-                    break
-            if found is None:
+            if themeid is None or themeid not in candidates:
                 unlinked.append(title)
-            else:
-                covered.pop(found)
         if not include_linked and not unlinked:
             continue
         best = _assign(titles, index)
@@ -284,12 +321,12 @@ def suggest(conn, include_linked=False, room=None):
         for choice in best["choices"]:
             for option in choice["options"]:
                 reachable.add(option["themeid"])
-        stray = [themeid for themeid in entry if themeid not in reachable]
+        stray = [themeid for themeid in themeids if themeid not in reachable]
         # Что записано в связях: показываем в таблице именно это, иначе после
         # подтверждения в колонках осталось бы предложение, а не факт.
         linked_parts = []
         by_library = {}
-        for themeid in entry:
+        for themeid in themeids:
             found_place = place_by_id.get(themeid)
             if found_place is None:
                 continue
@@ -315,7 +352,12 @@ def suggest(conn, include_linked=False, room=None):
             "ready": best["ready"],
             "linked": len(titles) - len(unlinked),
             "unlinked": unlinked,
-            "themeids": list(entry),
+            "themeids": themeids,
+            # Текущая привязка по позициям боя: что именно стоит и где лежит.
+            "current": [_current(row, place_by_id) for row in entry],
+            # Из чего выбирать вручную: все темы пакетов боя, а не только
+            # совпавшие по названию.
+            "catalog": _catalog(best, catalog_by_library),
             "stray": stray,
         }
         rooms.setdefault(roomid, []).append(item)
@@ -338,6 +380,10 @@ def suggest(conn, include_linked=False, room=None):
                     places = [number for number in used.get(option.get("themeid")) or []
                               if number != battle["gameindex"]]
                     option["battles"] = places
+            for place in battle.get("catalog") or []:
+                place["battles"] = [
+                    number for number in used.get(place.get("themeid")) or []
+                    if number != battle["gameindex"]]
         result.append({
             "roomid": roomid,
             "battles": battles,
@@ -403,6 +449,10 @@ def confirm(conn, roomid, battles):
         raise ValueError("для комнаты нет предложения")
     by_index = {int(item["gameindex"]): item for item in room["battles"]}
     index = library_index(conn)
+    pair_place = {}
+    for places in index.values():
+        for candidate in places:
+            pair_place[(candidate["libraryid"], candidate["position"])] = candidate
     written = 0
     for item in battles:
         gameindex = _number(item.get("gameindex"), "некорректный номер боя")
@@ -415,6 +465,10 @@ def confirm(conn, roomid, battles):
         items = item.get("items")
         if not isinstance(items, list) or len(items) != len(titles):
             raise ValueError("в бое %s должно быть %s тем" % (gameindex, len(titles)))
+        # Ручная привязка: ведущий сам указывает позицию, потому что название
+        # в записи боя могло отличаться. Тогда проверяем только, что такая
+        # позиция в пакете существует.
+        manual = bool(item.get("allow_mismatch"))
         resolved = []
         for number, choice in enumerate(items):
             if not isinstance(choice, dict):
@@ -428,6 +482,8 @@ def confirm(conn, roomid, battles):
                 if (candidate["libraryid"], candidate["position"]) == (libraryid, place):
                     found = candidate
                     break
+            if found is None and manual:
+                found = pair_place.get((libraryid, place))
             if found is None:
                 raise ValueError(
                     "тема «%s» не стоит на позиции %s в пакете %s"

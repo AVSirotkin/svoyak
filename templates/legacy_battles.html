@@ -111,21 +111,14 @@ function renderRoom(room) {
     const tbody = legacyNode('tbody');
     room.battles.forEach(function (item) {
         item.items = item.items || [];
-        // Бой уже связан: показываем не предложенные позиции, а записанные
-        // связи, чтобы их можно было поправить, а не переписать вслепую.
-        (item.themeids || []).forEach(function (themeid, index) {
-            if (themeid === null || themeid === undefined) return;
-            const choice = (item.choices || []).find(function (entry) {
-                return entry.index === index;
-            });
-            if (!choice) return;
-            const option = choice.options.find(function (candidate) {
-                return candidate.themeid === themeid;
-            });
-            if (option) {
-                item.items[index] = {libraryid: option.libraryid,
-                                     position: option.position};
-            }
+        // Что записано в связях — то и показываем в выборе: у боя позиции
+        // известны точно, а предложение подсказки могло не совпасть.
+        (item.current || []).forEach(function (entry) {
+            if (entry.libraryid === null || entry.libraryid === undefined) return;
+            if (entry.place === null || entry.place === undefined) return;
+            if (entry.position < 0 || entry.position >= item.titles.length) return;
+            item.items[entry.position] = {libraryid: entry.libraryid,
+                                          position: entry.place};
         });
         const row = legacyNode('tr');
         row.appendChild(legacyNode('td', 'legacy-num', item.gameindex));
@@ -187,48 +180,24 @@ function renderRoom(room) {
         row.appendChild(status);
         tbody.appendChild(row);
 
-        if (item.ready && item.choices && item.choices.length) {
+        if (item.catalog && item.catalog.length) {
             const extra = legacyNode('tr');
             const cell = legacyNode('td');
             cell.colSpan = 5;
             cell.className = 'small';
-            item.choices.forEach(function (choice) {
-                const line = legacyNode('div',
-                    'd-flex align-items-center gap-2 mt-1 flex-wrap');
-                line.appendChild(legacyNode('span', 'text-muted',
-                    'какая тема: ' + choice.title));
-                const select = document.createElement('select');
-                select.className = 'form-select form-select-sm';
-                select.style.width = 'auto';
-                const picked = (item.items || [])[choice.index];
-                choice.options.forEach(function (option) {
-                    const node = document.createElement('option');
-                    node.value = option.libraryid + ':' + option.position;
-                    node.textContent = (option.package
-                            || ('пакет ' + option.libraryid))
-                        + ' · позиция ' + option.position
-                        + (option.battles && option.battles.length
-                            ? ' · уже в бою ' + option.battles.join(', ') : '');
-                    if (picked && option.libraryid === picked.libraryid
-                            && option.position === picked.position) {
-                        node.selected = true;
-                    }
-                    select.appendChild(node);
-                });
-                select.onchange = function () {
-                    const pair = select.value.split(':');
-                    item.items[choice.index] = {
-                        libraryid: Number(pair[0]),
-                        position: Number(pair[1])
-                    };
-                    item.refined = true;
-                    status.textContent = '';
-                    status.appendChild(legacyNode('span', 'badge bg-info text-dark',
-                        'уточнено'));
-                };
-                line.appendChild(select);
-                cell.appendChild(line);
-            });
+            const panel = legacyNode('div', 'mt-2');
+            panel.hidden = true;
+            renderBindingPanel(item, room.roomid, panel);
+            const toggle = legacyNode('button',
+                'btn btn-sm btn-outline-secondary', 'Привязка по позициям');
+            toggle.type = 'button';
+            toggle.onclick = function () {
+                panel.hidden = !panel.hidden;
+                toggle.textContent = panel.hidden
+                    ? 'Привязка по позициям' : 'Свернуть привязку';
+            };
+            cell.appendChild(toggle);
+            cell.appendChild(panel);
             extra.appendChild(cell);
             tbody.appendChild(extra);
         }
@@ -237,6 +206,126 @@ function renderRoom(room) {
     body.appendChild(table);
     card.appendChild(body);
     return card;
+}
+
+// Ручная привязка: у каждой темы боя свой список — все темы пакетов боя.
+// Название могло измениться, поэтому выбор не ограничен совпавшими темами.
+function renderBindingPanel(item, roomid, panel) {
+    let save = null;
+    item.titles.forEach(function (title, index) {
+        const line = legacyNode('div',
+            'd-flex align-items-center gap-2 mt-1 flex-wrap');
+        line.appendChild(legacyNode('span', 'text-muted',
+            (index + 1) + '. ' + title));
+        const current = (item.current || []).find(function (entry) {
+            return entry.position === index;
+        });
+        const suggested = (item.items || [])[index] || null;
+        const select = document.createElement('select');
+        select.className = 'form-select form-select-sm';
+        select.style.width = 'auto';
+        // Пустой вариант остаётся, если тема не нашлась и выбирать не из чего:
+        // молча подставлять первую тему пакета нельзя — это тихая ошибка.
+        const blank = document.createElement('option');
+        blank.value = '';
+        blank.textContent = '— выберите тему —';
+        select.appendChild(blank);
+        let selected = false;
+        item.catalog.forEach(function (place) {
+            const option = document.createElement('option');
+            option.value = place.libraryid + ':' + place.position;
+            option.textContent = (place.package || ('пакет ' + place.libraryid))
+                + ' · позиция ' + place.position + ' · ' + place.title
+                + (place.battles && place.battles.length
+                    ? ' · уже в бою ' + place.battles.join(', ') : '');
+            const exact = current !== undefined && current.libraryid !== null
+                && current.libraryid === place.libraryid
+                && current.themeid === place.themeid;
+            if (exact) {
+                option.selected = true;
+                selected = true;
+            } else if (!selected && suggested
+                    && suggested.libraryid === place.libraryid
+                    && suggested.position === place.position) {
+                option.selected = true;
+                selected = true;
+            }
+            select.appendChild(option);
+        });
+        if (!selected) blank.selected = true;
+        const hint = legacyNode('span', 'legacy-positions', '');
+        const sync = function () {
+            if (!select.value) {
+                delete item.items[index];
+                hint.textContent = 'не выбрано';
+                if (save) save.disabled = true;
+                return;
+            }
+            const pair = select.value.split(':');
+            const chosen = item.catalog.find(function (place) {
+                return place.libraryid === Number(pair[0])
+                    && place.position === Number(pair[1]);
+            });
+            item.items[index] = {libraryid: Number(pair[0]),
+                                 position: Number(pair[1])};
+            if (chosen && chosen.title !== title) {
+                hint.textContent = 'в бою «' + title + '», в пакете «'
+                    + chosen.title + '»';
+            } else {
+                hint.textContent = '';
+            }
+            if (save) save.disabled = !bindingComplete(item);
+        };
+        select.onchange = sync;
+        sync();
+        line.appendChild(select);
+        line.appendChild(hint);
+        panel.appendChild(line);
+    });
+    const saveButton = legacyNode('button', 'btn btn-sm btn-primary mt-2',
+        'Сохранить привязку');
+    saveButton.type = 'button';
+    saveButton.onclick = function () { saveBattle(roomid, item, saveButton); };
+    save = saveButton;
+    saveButton.disabled = !bindingComplete(item);
+    panel.appendChild(saveButton);
+    panel.appendChild(legacyNode('span', 'legacy-positions ms-2',
+        'нумерация позиций — как в колонке «Позиции»'));
+}
+
+function bindingComplete(item) {
+    for (let number = 0; number < item.titles.length; number += 1) {
+        if (!item.items[number]) return false;
+    }
+    return true;
+}
+
+async function saveBattle(roomid, item, button) {
+    if (!bindingComplete(item)) {
+        alert('Выберите тему для каждой позиции боя.');
+        return;
+    }
+    button.disabled = true;
+    const label = button.textContent;
+    button.textContent = 'Записываем…';
+    try {
+        const response = await fetch('/api/legacy/' + roomid + '/confirm', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({battles: [{
+                gameindex: item.gameindex,
+                items: item.items,
+                allow_mismatch: true
+            }]})
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.message || ('HTTP ' + response.statusCode));
+        await loadLegacy(roomid);
+    } catch (error) {
+        button.disabled = false;
+        button.textContent = label;
+        alert('Не удалось записать привязку: ' + (error.message || error));
+    }
 }
 
 async function loadLegacy(roomid) {

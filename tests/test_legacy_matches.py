@@ -575,6 +575,115 @@ class DuplicateTitleTests(LegacyBase):
         self.assertEqual(count, 0)
 
 
+class ManualBindingTests(LegacyBase):
+    """Ручная привязка: видно текущие позиции и можно указать любую тему пакета."""
+
+    def test_catalog_lists_every_package_theme(self):
+        battle = self.suggest()[0]['battles'][0]
+        self.assertEqual(len(battle['catalog']), 6, battle['catalog'])
+        self.assertEqual([place['position'] for place in battle['catalog']],
+                         [0, 1, 2, 3, 4, 5])
+        self.assertEqual([place['title'] for place in battle['catalog']],
+                         self.titles)
+        self.assertTrue(all(place['themeid'] for place in battle['catalog']))
+
+    def test_current_shows_written_links_by_position(self):
+        response = self.confirm_items([{'libraryid': self.libraryid, 'position': 1},
+                                       {'libraryid': self.libraryid, 'position': 0}]
+                                      + [{'libraryid': self.libraryid,
+                                          'position': position}
+                                         for position in range(2, 6)],
+                                      allow_mismatch=True)
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        battle = self.suggest()[0]['battles'][0]
+        current = {row['position']: row for row in battle['current']}
+        self.assertEqual(sorted(current), [0, 1, 2, 3, 4, 5])
+        self.assertEqual(current[0]['place'], 1)
+        self.assertEqual(current[0]['title'], self.titles[1])
+        self.assertEqual(current[1]['place'], 0)
+
+    def test_links_count_by_position_not_by_theme(self):
+        # Две позиции боя могут указывать на одну тему пакета: обе связи
+        # стоят на месте, и бой не должен считаться связанным наполовину.
+        self.confirm_items(items_for(self.libraryid, 6))
+        conn = db()
+        try:
+            first = conn.execute(
+                "SELECT themeid, version FROM battle_themes WHERE roomid = ? "
+                "AND gameindex = 1 AND position = 2", (ROOM,)).fetchone()
+            conn.execute(
+                "UPDATE battle_themes SET themeid = ?, version = ? "
+                "WHERE roomid = ? AND gameindex = 1 AND position = 5",
+                (first['themeid'], first['version'], ROOM))
+            conn.commit()
+        finally:
+            conn.close()
+        battle = self.suggest()[0]['battles'][0]
+        self.assertEqual(battle['linked'], 5, battle)
+        self.assertEqual(battle['unlinked'], [self.titles[5]], battle)
+
+    def test_manual_binding_allows_other_title(self):
+        response = self.confirm_items([
+            {'libraryid': self.libraryid, 'position': 1},
+            {'libraryid': self.libraryid, 'position': 0},
+            {'libraryid': self.libraryid, 'position': 2},
+            {'libraryid': self.libraryid, 'position': 3},
+            {'libraryid': self.libraryid, 'position': 4},
+            {'libraryid': self.libraryid, 'position': 5},
+        ], allow_mismatch=True)
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        conn = db()
+        try:
+            rows = conn.execute(
+                "SELECT position, themeid FROM battle_themes WHERE roomid = ? "
+                "AND gameindex = 1 ORDER BY position", (ROOM,)).fetchall()
+            expected = conn.execute(
+                "SELECT themeid FROM package_themes WHERE libraryid = ? "
+                "AND revision = 1 AND position = 1", (self.libraryid,)).fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual([row['themeid'] for row in rows][0], expected)
+        self.assertEqual([row['position'] for row in rows], [0, 1, 2, 3, 4, 5])
+
+    def test_manual_binding_still_checks_position_exists(self):
+        response = self.confirm_items([
+            {'libraryid': self.libraryid, 'position': 99}
+        ] + [{'libraryid': self.libraryid, 'position': position}
+             for position in range(1, 6)], allow_mismatch=True)
+        self.assertEqual(response.status_code, 400, response.get_data(as_text=True))
+
+    def confirm_items(self, items, allow_mismatch=False):
+        battle = {'gameindex': 1, 'items': items}
+        if allow_mismatch:
+            battle['allow_mismatch'] = True
+        return self.admin.post(BASE + '/api/legacy/%d/confirm' % ROOM,
+                               json={'battles': [battle]})
+
+    def test_catalog_available_when_title_is_missing(self):
+        # Одна тема боя не нашлась в пакете: привязать остальные всё равно
+        # можно, и в выборе должен быть весь пакет.
+        conn = db()
+        conn.execute("INSERT INTO log (date, roomid, event, data) VALUES (?, ?, ?, ?)",
+                     ('Wed Nov 19 22:00:00 2020', ROOM, 'save game result',
+                      legacy_row(3, self.titles[:5] + ['Неизвестная %s' % self.suffix])))
+        conn.execute(
+            "INSERT INTO results (roomid, gameindex, playerid, name, score, position) "
+            "VALUES (?, ?, ?, ?, ?, ?)", (ROOM, 3, 1, 'Игрок 1', 10, 1))
+        conn.commit()
+        conn.close()
+        battles = {item['gameindex']: item for item in self.suggest()[0]['battles']}
+        battle = battles[3]
+        self.assertEqual(battle['missing'], ['Неизвестная %s' % self.suffix])
+        self.assertEqual(len(battle['catalog']), 6, battle['catalog'])
+
+    def test_page_has_binding_panel(self):
+        page = self.admin.get(BASE + '/admin/legacy')
+        text = page.get_data(as_text=True)
+        self.assertIn('Привязка по позициям', text)
+        self.assertIn('renderBindingPanel', text)
+        self.assertIn('allow_mismatch', text)
+
+
 class RightsTests(LegacyBase):
     def test_host_cannot_open_page(self):
         response = self.host.get(BASE + '/admin/legacy')
