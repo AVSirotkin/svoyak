@@ -6822,7 +6822,11 @@ def PackagePage(libraryid):
 @app.route('/api/packages/library/<int:libraryid>/take', subdomain="svoyak", methods=["POST"])
 @login_required
 def PackageTakeToRoom(libraryid):
-    """Кладёт копию пакета в комнату — дальше он виден в пульте этой комнаты."""
+    """Кладёт копию пакета в комнату — дальше он виден в пульте этой комнаты.
+
+    Повторное нажатие не создаёт вторую копию: в комнате и так уже лежит этот
+    пакет, ответ сообщает, что копия была.
+    """
     user = current_user()
     data = request.get_json(silent=True) or {}
     try:
@@ -6850,6 +6854,14 @@ def PackageTakeToRoom(libraryid):
                 {"status": "error",
                  "message": "Пакет доступен только в своём турнире или по правам"},
                 ensure_ascii=False), 403
+        existing = conn.execute(
+            "SELECT packageid FROM packages WHERE roomid = ? AND libraryid = ? "
+            "ORDER BY packageid LIMIT 1", (roomid, libraryid)).fetchone()
+        if existing is not None:
+            conn.execute("COMMIT")
+            return json.dumps({"status": "ok", "packageid": existing[0],
+                               "roomid": roomid, "already": True},
+                              ensure_ascii=False)
         source = conn.execute(
             "SELECT data FROM package_revisions WHERE libraryid = ? "
             "ORDER BY revision DESC LIMIT 1", (libraryid,),

@@ -1336,7 +1336,7 @@ async function syncPackagesWithServer() {
     }
 }
 
-async function downloadPackagesFromServer() {
+async function downloadPackagesFromServer(silent) {
     try {
         const resp = await fetch(`/api/packages/${gameState.roomId}`);
         const list = await resp.json();
@@ -1360,14 +1360,22 @@ async function downloadPackagesFromServer() {
             });
             added++;
         }
-        savePackagesToLocalStorage();
-        renderPackageSelector();
-        updatePackageInfo();   // обновить сегменты (появятся новые пакеты в выборе)
+        if (added > 0) {
+            savePackagesToLocalStorage();
+            renderPackageSelector();
+            updatePackageInfo();   // обновить сегменты (появятся новые пакеты в выборе)
+            // Пакет в комнате появился, а выбранного не было — берём его.
+            if (!currentPackageLocalId) {
+                const first = packages.find(p => !String(p.localId).startsWith('plan:'));
+                if (first) switchPackage(first.localId);
+            }
+        }
+        if (silent) return;
         alert(added > 0
             ? `✅ Загружено новых пакетов с сервера: ${added}`
             : 'На сервере нет новых пакетов');
     } catch (e) {
-        alert('❌ Ошибка загрузки: ' + e.message);
+        if (!silent) alert('❌ Ошибка загрузки: ' + e.message);
     }
 }
 
@@ -4778,6 +4786,9 @@ function init_page() {
         if (fallback) switchPackage(fallback.localId);
     }
     renderPackageSelector();
+    // Копию могли положить в комнату с другого устройства: подхватываем её сами,
+    // иначе ведущий видит «нет пакета» и жмёт «скачать» вручную.
+    setTimeout(() => { downloadPackagesFromServer(true); }, 400);
 
     loadGame(gameindex);
     // Уход со страницы: позицию указателя досылаем. Слушатель ставим до

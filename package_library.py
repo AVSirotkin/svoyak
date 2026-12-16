@@ -1562,7 +1562,11 @@ def _role_of(user):
 
 
 def library_copies(conn, libraryid):
-    """Все копии пакета по комнатам."""
+    """Все копии пакета по комнатам.
+
+    duplicate отмечает лишние копии: один и тот же пакет в комнате нужен один
+    раз, и такая копия обычно осталась от повторного «скопировать».
+    """
     rows = conn.execute(
         "SELECT p.packageid, p.roomid, p.name, p.data, p.updated_at, p.created_at, "
         "r.date, r.finished, u.name AS owner, v.venuename "
@@ -1580,6 +1584,14 @@ def library_copies(conn, libraryid):
             "updated": (row[4] or row[5] or "")[:16],
             "date": row[6], "finished": row[7], "owner": row[8], "venue": row[9],
         })
+    per_room = {}
+    for copy in copies:
+        per_room[copy["roomid"]] = per_room.get(copy["roomid"], 0) + 1
+    first_in_room = {}
+    for copy in copies:
+        first_in_room.setdefault(copy["roomid"], copy["packageid"])
+        copy["duplicate"] = (per_room[copy["roomid"]] > 1
+                             and copy["packageid"] != first_in_room[copy["roomid"]])
     return copies
 
 

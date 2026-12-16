@@ -223,6 +223,50 @@ class HolderTests(RightsBase):
         self.assertEqual(self.revoke(self.holder, self.holder.userid, 'holder').status_code, 200)
         self.assertEqual(self.rights(), [(self.other.userid, 'holder', 0)])
 
+    def test_take_twice_makes_one_copy(self):
+        # Двойное нажатие «скопировать» не должно оставлять в комнате два
+        # одинаковых пакета: второй раз просто сообщаем, что копия уже есть.
+        first = self.holder.post(
+            BASE + '/api/packages/library/%d/take' % self.libraryid,
+            json={'roomid': self.room1})
+        self.assertEqual(first.status_code, 200, first.get_data(as_text=True))
+        body = json.loads(first.get_data(as_text=True))
+        self.assertNotIn('already', body)
+
+        second = self.holder.post(
+            BASE + '/api/packages/library/%d/take' % self.libraryid,
+            json={'roomid': self.room1})
+        self.assertEqual(second.status_code, 200, second.get_data(as_text=True))
+        again = json.loads(second.get_data(as_text=True))
+        self.assertTrue(again.get('already'))
+        self.assertEqual(again['packageid'], body['packageid'])
+
+        conn = db()
+        copies = conn.execute(
+            "SELECT packageid FROM packages WHERE roomid = ? AND libraryid = ?",
+            (self.room1, self.libraryid)).fetchall()
+        conn.close()
+        self.assertEqual([row[0] for row in copies], [body['packageid']])
+
+    def test_copies_mark_duplicates(self):
+        # Старые двойные копии видны в списке: лишнюю можно убрать.
+        conn = db()
+        row = conn.execute(
+            "SELECT data FROM package_revisions WHERE libraryid = ? "
+            "ORDER BY revision DESC LIMIT 1", (self.libraryid,)).fetchone()
+        name = package_library.library_name(conn, self.libraryid)
+        for _ in range(2):
+            conn.execute(
+                "INSERT INTO packages (roomid, name, data, libraryid, revision) "
+                "VALUES (?, ?, ?, ?, 1)",
+                (self.room1, name, row[0], self.libraryid))
+        conn.commit()
+        copies = package_library.library_copies(conn, self.libraryid)
+        conn.close()
+        in_room = [copy for copy in copies if copy['roomid'] == self.room1]
+        self.assertEqual(len(in_room), 2)
+        self.assertEqual([copy['duplicate'] for copy in in_room], [False, True])
+
     def test_stranger_cannot_grant(self):
         response = self.grant(self.other, self.other.userid, 'organizer')
         self.assertEqual(response.status_code, 403)

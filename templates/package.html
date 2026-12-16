@@ -317,16 +317,24 @@
             </thead>
             <tbody>
                 {% for copy in copies %}
-                <tr>
-                    <td><a href="/plan/{{ copy.roomid }}">{{ copy.roomid }}</a></td>
+                <tr{% if copy.duplicate %} class="table-warning"{% endif %}>
+                    <td><a href="/plan/{{ copy.roomid }}">{{ copy.roomid }}</a>
+                        {% if copy.duplicate %}
+                        <span class="badge bg-warning text-dark"
+                              title="в этой комнате уже есть копия пакета">лишняя копия</span>
+                        {% endif %}
+                    </td>
                     <td class="small">{{ copy.date or '—' }}</td>
                     <td class="small">{{ copy.owner or '—' }}</td>
                     <td class="small">{{ copy.venue or '—' }}</td>
                     <td class="text-end">{{ copy.topics }}</td>
                     <td class="small text-muted">{{ copy.updated }}</td>
-                    <td class="text-end">
+                    <td class="text-end text-nowrap">
                         <a class="btn btn-sm btn-outline-secondary"
                            href="/plan/{{ copy.roomid }}/questions">Темы по боям</a>
+                        <button class="btn btn-sm btn-outline-danger" type="button"
+                                onclick="removeCopy({{ copy.roomid }}, {{ copy.packageid }})"
+                                title="убрать эту копию из комнаты">Убрать</button>
                     </td>
                 </tr>
                 {% else %}
@@ -720,11 +728,41 @@
         if (!select) {
             return;
         }
+        const roomid = parseInt(select.value, 10);
         const data = await postJson('/api/packages/library/{{ entry.libraryid }}/take',
-                                    {roomid: parseInt(select.value, 10)});
-        if (data) {
+                                    {roomid: roomid});
+        if (!data) {
+            return;
+        }
+        if (data.already) {
+            alert('В комнате ' + data.roomid + ' уже лежит копия этого пакета — ' +
+                  'вторую делать не нужно.');
+        } else {
             alert('Копия пакета добавлена в комнату ' + data.roomid +
                   '.\nДальше: «Вопросы по боям» в пульте этой комнаты.');
+        }
+        // Список копий перерисовываем сразу: иначе кажется, что ничего не вышло.
+        document.location.reload();
+    }
+
+    // Лишняя копия в комнате: пульт показывает её как второй пакет с тем же
+    // именем, поэтому такую копию видно и можно убрать.
+    async function removeCopy(roomid, packageid) {
+        if (!confirm('Убрать копию пакета из комнаты ' + roomid + '?')) {
+            return;
+        }
+        try {
+            const response = await fetch('/api/packages/' + roomid + '/' + packageid,
+                                         {method: 'DELETE'});
+            if (!response.ok) {
+                const data = await response.json().catch(function () { return {}; });
+                alert('Не удалось убрать: ' +
+                      (data.message || ('HTTP ' + response.status)));
+                return;
+            }
+            document.location.reload();
+        } catch (error) {
+            alert('Не удалось убрать: ' + (error.message || error));
         }
     }
 
