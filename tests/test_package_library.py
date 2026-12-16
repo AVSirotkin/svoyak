@@ -1341,6 +1341,68 @@ class LegacyLogTests(unittest.TestCase):
         # Опознались те темы, чьи названия сошлись.
         self.assertEqual(len(usage[0]["topics"]), len(self.THEMES) - 2)
 
+    def test_link_resolves_same_name_theme(self):
+        # В пакете две темы с одним названием и разными вопросами. Какая
+        # игралась, знает только записанная связь: с ней бой остаётся целым.
+        suffix = uuid.uuid4().hex[:6]
+        title = "Двойник " + suffix
+        others = ["Тема %s %s" % (suffix, index) for index in range(5)]
+        titles = others + [title]
+        self._old_game(self.ROOM, 1, titles)
+        data = {"topics": [
+            {"topic": title,
+             "questions": [{"value": 10, "text": "первый вариант " + suffix,
+                            "answer": "раз"}]},
+            {"topic": title,
+             "questions": [{"value": 10, "text": "второй вариант " + suffix,
+                            "answer": "два"}]},
+        ] + [{"topic": other,
+              "questions": [{"value": 10, "text": "вопрос " + other,
+                             "answer": "ответ"}]} for other in others],
+            "sourceFileName": "legacy.json"}
+        cursor = self.conn.execute(
+            "INSERT INTO packages (roomid, name, data) VALUES (?, ?, ?)",
+            (self.ROOM, "Двойники " + suffix,
+             json.dumps(data, ensure_ascii=False)))
+        packageid = cursor.lastrowid
+        package_library.ensure_library(self.conn)
+        package_library.link_package(self.conn, packageid)
+        libraryid = self._libraryid(packageid)
+
+        # Без связей одноимённая тема выпадает: бой выглядит на пять тем.
+        without = [layout for layout in package_library.theme_layouts(self.conn)
+                   if (layout["roomid"], layout["gameindex"]) == (self.ROOM, 1)][0]
+        self.assertEqual(len(without["themes"]), 5, without["themes"])
+
+        # Связь указывает на второй вариант: бой снова целый.
+        links = self.conn.execute(
+            "SELECT position, themeid, version FROM package_themes "
+            "WHERE libraryid = ? AND revision = 1 ORDER BY position",
+            (libraryid,)).fetchall()
+        self.assertEqual(len(links), 7)
+        position_of = {row["position"]: row for row in links}
+        chosen = position_of[1]  # второй «Двойник»
+        signature = package_library.theme_signature(data["topics"][1])
+        for number in range(len(titles)):
+            if number == 5:
+                row = chosen
+            else:
+                # Остальные темы идут после двойников, в порядке списка.
+                row = position_of[2 + number]
+            self.conn.execute(
+                "INSERT OR REPLACE INTO battle_themes "
+                "(roomid, gameindex, source, position, themeid, version) "
+                "VALUES (?, 1, 'legacy', ?, ?, ?)",
+                (self.ROOM, number, row["themeid"], row["version"]))
+        layout = [item for item in package_library.theme_layouts(self.conn)
+                  if (item["roomid"], item["gameindex"]) == (self.ROOM, 1)][0]
+        self.assertEqual(len(layout["themes"]), 6, layout["themes"])
+        self.assertEqual(package_library.theme_signature(layout["themes"][5]),
+                         signature)
+        usage = package_library.library_usage(self.conn, libraryid)
+        self.assertEqual(len(usage), 1, usage)
+        self.assertEqual(len(usage[0]["topics"]), 6, usage[0]["topics"])
+
     def test_layout_wins_over_old_log(self):
         # Тот же бой уже размечен в плане: подписи вопросов точнее названий.
         self._old_game(self.ROOM, 1, self.THEMES)
@@ -1354,6 +1416,22 @@ class LegacyLogTests(unittest.TestCase):
                    if (layout["roomid"], layout["gameindex"]) == (self.ROOM, 1)]
         self.assertEqual(len(layouts), 1)
         self.assertEqual(layouts[0]["source"], "plan")
+
+
+    def test_library_only_package_has_theme_history(self):
+        # Пакет загружен в библиотеку и ещё не скопирован в турнир: копий нет,
+        # а тем история знать должна — она читает ревизию.
+        suffix = uuid.uuid4().hex[:6]
+        titles = ["Тема %s %s" % (suffix, index) for index in range(3)]
+        package_library.ensure_library(self.conn)
+        cursor = self.conn.execute(
+            "INSERT INTO package_library (name) VALUES (?)", ("Без копии " + suffix,))
+        libraryid = cursor.lastrowid
+        package_library.add_revision(self.conn, libraryid, package_data(titles))
+        themes = package_library.package_themes(self.conn, libraryid)
+        self.assertEqual([theme["topic"] for theme in themes], titles)
+        history = package_library.theme_history(self.conn, libraryid)
+        self.assertEqual([item["topic"] for item in history], titles)
 
 
 class PhantomBattleTests(unittest.TestCase):

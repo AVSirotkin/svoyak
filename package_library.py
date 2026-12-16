@@ -572,15 +572,34 @@ def attributed_legacy(conn):
     почти все темы боя, значит играли именно его, и темы боя — это темы пакета
     со своими вопросами. Одиночные совпадения названий ничего не значат.
     Ручные пометки ведущего главнее: "own" привязывает, "foreign" убирает.
+
+    Если у боя уже есть записанные связи, они решают, какая из одноимённых тем
+    игралась: иначе такая тема выпадала из истории пакета и бой выглядел
+    разложенным наполовину.
     """
     index = library_title_index(conn)
     marks = battle_marks(conn)
+    links = linked_battle_positions(conn)
+    payloads = {}
     result = {}
     for (roomid, gameindex), game in legacy_layouts(conn).items():
-        keys = [theme_title_key(title) for title in game["titles"]]
-        keys = [key for key in keys if key]
+        titles = game["titles"]
+        positions = [(number, theme_title_key(title))
+                     for number, title in enumerate(titles)]
+        keys = [key for _, key in positions if key]
         if not keys or not index:
             continue
+        battle_links = links.get((roomid, str(gameindex))) or {}
+        linked_signatures = {}
+        for number, key in positions:
+            themeid = battle_links.get(number)
+            if themeid is None or not key:
+                continue
+            if themeid not in payloads:
+                payloads[themeid] = theme_payload(conn, themeid)
+            theme = payloads[themeid]
+            if theme is not None:
+                linked_signatures[key] = theme_signature(theme)
         need = max(LEGACY_MIN_TITLES, int(math.ceil(len(keys) * LEGACY_COVERAGE)))
         found = {}
         for libraryid, entry in index.items():
@@ -592,11 +611,19 @@ def attributed_legacy(conn):
                 continue
             themes = []
             for key in matched:
-                # Одноимённых тем в пакете может быть несколько: какая из них
-                # игралась, по названию не понять — такую тему не берём.
+                # Одноимённых тем в пакете может быть несколько: без связи
+                # какая из них игралась, по названию не понять.
                 variants = entry["titles"][key]
                 if len(variants) == 1:
                     themes.append(variants[0])
+                    continue
+                signature = linked_signatures.get(key)
+                if signature is None:
+                    continue
+                chosen = next((variant for variant in variants
+                               if theme_signature(variant) == signature), None)
+                if chosen is not None:
+                    themes.append(chosen)
             if not themes:
                 continue
             found[libraryid] = {"themes": themes, "matched": len(matched),
@@ -1958,6 +1985,40 @@ def linked_battles(conn, libraryid):
     return result
 
 
+def linked_battle_positions(conn):
+    """Записанные связи по позициям боя: {(комната, бой): {позиция: themeid}}."""
+    if not has_table(conn, "battle_themes"):
+        return {}
+    try:
+        rows = conn.execute(
+            "SELECT roomid, gameindex, position, themeid FROM battle_themes").fetchall()
+    except sqlite3.Error:
+        return {}
+    links = {}
+    for row in rows:
+        try:
+            key = (int(row["roomid"]), str(row["gameindex"]))
+        except (TypeError, ValueError):
+            continue
+        links.setdefault(key, {})[int(row["position"])] = int(row["themeid"])
+    return links
+
+
+def theme_payload(conn, themeid):
+    """Действующая тема по идентификатору: вопросы из последней версии."""
+    if themeid is None or not has_table(conn, "theme_versions"):
+        return None
+    try:
+        row = conn.execute(
+            "SELECT payload FROM theme_versions WHERE themeid = ? "
+            "ORDER BY version DESC LIMIT 1", (themeid,)).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    return load_json(row["payload"]) or None
+
+
 def library_battle_counts(conn):
     """libraryid → сколько разных боёв: план, привязки тем и старые бои.
 
@@ -2362,11 +2423,22 @@ def library_listeners(conn, libraryid, mode=EXPOSURE_HALL):
 
 
 def package_themes(conn, libraryid):
-    """Темы пакета по порядку — из самой свежей копии."""
+    """Темы пакета по порядку — из самой свежей копии или из ревизии.
+
+    Пакет мог быть загружен в библиотеку и ещё не скопирован в турнир: тогда
+    копий нет, а темы есть в ревизии.
+    """
     row = conn.execute(
         "SELECT data FROM packages WHERE libraryid = ? ORDER BY packageid DESC LIMIT 1",
         (libraryid,),
     ).fetchone()
+    if row is None:
+        try:
+            row = conn.execute(
+                "SELECT data FROM package_revisions WHERE libraryid = ? "
+                "ORDER BY revision DESC LIMIT 1", (libraryid,)).fetchone()
+        except sqlite3.Error:
+            row = None
     if row is None:
         return []
     return [topic for topic in package_topics(row[0]) if isinstance(topic, dict)]
