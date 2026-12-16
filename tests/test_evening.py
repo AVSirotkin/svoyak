@@ -83,13 +83,22 @@ class EveningBase(unittest.TestCase):
         return client
 
     def new_room(self, ownerid):
-        roomid = 9900 + int(uuid.uuid4().hex[:3], 16)
+        # Номер обязан быть новым: при совпадении комната унаследует пакеты и
+        # бои прошлого теста, и подсказки начнут врать через раз.
         conn = db()
-        conn.execute(
-            "INSERT OR REPLACE INTO activerooms (roomid, date, venueid, finished, ownerid) "
-            "VALUES (?, '2026-11-20', 0, 0, ?)", (roomid, ownerid))
-        conn.commit()
-        conn.close()
+        try:
+            for _ in range(200):
+                roomid = 9900 + int(uuid.uuid4().hex[:3], 16)
+                taken = conn.execute("SELECT 1 FROM activerooms WHERE roomid = ?",
+                                     (roomid,)).fetchone()
+                if taken is None:
+                    break
+            conn.execute(
+                "INSERT INTO activerooms (roomid, date, venueid, finished, ownerid) "
+                "VALUES (?, '2026-11-20', 0, 0, ?)", (roomid, ownerid))
+            conn.commit()
+        finally:
+            conn.close()
         return roomid
 
     def upload(self, label):

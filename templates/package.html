@@ -189,6 +189,28 @@
 {% endif %}
 
 {% if access.content %}
+{% if duplicates %}
+<div class="alert alert-warning py-2 small mb-3" id="duplicates">
+    <strong>В пакете повторяются темы.</strong>
+    Одинаковые вопросы стоят на нескольких позициях — в бою это один и тот же набор
+    вопросов дважды. В базе у них общий идентификатор темы, поэтому статистика и
+    подсказки считают их одной темой, но игру это не исправит: лишние копии лучше
+    убрать из пакета.
+    <ul class="mb-0 mt-1">
+        {% for group in duplicates %}
+        <li>«{{ group.title }}» — позиции {{ group.numbers | join(', ') }}
+            {% if not group.exact %}
+            <span class="badge bg-light text-dark border"
+                  title="вопросы немного отличаются, но в базе это одна тема">та же тема с правкой</span>
+            {% endif %}
+            {% if group.titles | unique | list | length > 1 %}
+            <span class="text-muted">(названия: {{ group.titles | join(' / ') }})</span>
+            {% endif %}
+        </li>
+        {% endfor %}
+    </ul>
+</div>
+{% endif %}
 <div class="card mb-3" id="layouts">
     <div class="card-header fw-semibold">Раскладки на бои</div>
     <div class="card-body">

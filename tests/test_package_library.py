@@ -192,6 +192,115 @@ class ListenerTests(unittest.TestCase):
         self.assertIsNone(package_library.parse_time("не дата"))
 
 
+class DuplicateThemeTests(unittest.TestCase):
+    """Повторяющиеся темы внутри пакета: их видно на странице пакета."""
+
+    def setUp(self):
+        package_library.reset_caches()
+        site.DB_PATH = WORK_DB
+        self.suffix = uuid.uuid4().hex[:6]
+        self.owner = self.registered()
+
+    def registered(self):
+        client = site.app.test_client()
+        login = 'dup_' + uuid.uuid4().hex[:8]
+        response = client.post(BASE + '/register', data={
+            'login': login, 'name': 'Дубль ' + login,
+            'password': 'secret123', 'password2': 'secret123'})
+        self.assertEqual(response.status_code, 302, response.get_data(as_text=True))
+        conn = db()
+        userid = conn.execute("SELECT userid FROM users WHERE login = ?",
+                              (login,)).fetchone()[0]
+        conn.execute("UPDATE users SET role = 'ведущий' WHERE userid = ?", (userid,))
+        conn.commit()
+        conn.close()
+        client.userid = userid
+        return client
+
+    def package_with(self, topics):
+        conn = db()
+        try:
+            add_room(conn, 9411, self.owner.userid)
+            packageid = add_package(conn, 9411, 'Пакет с повтором ' + self.suffix, topics)
+            libraryid = conn.execute(
+                "SELECT libraryid FROM packages WHERE packageid = ?",
+                (packageid,)).fetchone()[0]
+            conn.commit()
+            return packageid, libraryid
+        finally:
+            conn.close()
+
+    def package_with_data(self, data):
+        conn = db()
+        try:
+            add_room(conn, 9411, self.owner.userid)
+            cursor = conn.execute(
+                "INSERT INTO packages (roomid, name, data) VALUES (?, ?, ?)",
+                (9411, 'Пакет ' + self.suffix, json.dumps(data, ensure_ascii=False)))
+            packageid = cursor.lastrowid
+            package_library.ensure_library(conn)
+            package_library.link_package(conn, packageid)
+            libraryid = conn.execute(
+                "SELECT libraryid FROM packages WHERE packageid = ?",
+                (packageid,)).fetchone()[0]
+            conn.commit()
+            return packageid, libraryid
+        finally:
+            conn.close()
+
+    def test_finds_identical_themes(self):
+        groups = package_library.duplicate_themes(package_data(['Кино', 'Музыка', 'Кино']))
+        self.assertEqual(groups, [{"positions": [0, 2], "numbers": [1, 3], "title": "Кино",
+                                   "titles": ["Кино", "Кино"]}])
+
+    def test_different_questions_are_not_duplicates(self):
+        data = {"topics": [
+            {"topic": "Кино", "questions": [{"value": 10, "text": "раз", "answer": "а"}]},
+            {"topic": "Кино", "questions": [{"value": 10, "text": "два", "answer": "б"}]},
+        ]}
+        self.assertEqual(package_library.duplicate_themes(data), [])
+
+    def test_package_page_warns_about_duplicates(self):
+        title = 'Кино-' + self.suffix
+        _, libraryid = self.package_with([title, 'Музыка-' + self.suffix, title])
+        page = self.owner.get(BASE + '/packages/%d' % libraryid)
+        self.assertEqual(page.status_code, 200, page.get_data(as_text=True))
+        text = page.get_data(as_text=True)
+        self.assertIn('id="duplicates"', text)
+        self.assertIn('повторяются темы', text)
+        self.assertIn('позиции 1, 3', text)
+
+    def test_clean_package_has_no_warning(self):
+        _, libraryid = self.package_with(['Кино-' + self.suffix, 'Музыка-' + self.suffix])
+        text = self.owner.get(BASE + '/packages/%d' % libraryid).get_data(as_text=True)
+        self.assertNotIn('id="duplicates"', text)
+
+    def test_same_theme_with_correction_is_reported(self):
+        # Вопросы той же темы поправлены: подпись другая, но тема в базе одна.
+        def questions(prefix="вопрос"):
+            return [{"value": 10 + index, "text": "%s %d" % (prefix, index), "answer": "о"}
+                    for index in range(5)]
+
+        title = 'Кино-' + self.suffix
+        first = {"topic": title, "questions": questions()}
+        second = {"topic": title, "questions": questions()}
+        second["questions"][0]["text"] = "вопрос 0 с правкой"
+        data = {"topics": [first, {"topic": 'Музыка-' + self.suffix,
+                                   "questions": questions("музыка")}, second]}
+        _, libraryid = self.package_with_data(data)
+        conn = db()
+        try:
+            groups = package_library.package_duplicates(conn, libraryid, data)
+        finally:
+            conn.close()
+        self.assertEqual(len(groups), 1, groups)
+        self.assertEqual(groups[0]["positions"], [0, 2])
+        self.assertFalse(groups[0]["exact"])
+        text = self.owner.get(BASE + '/packages/%d' % libraryid).get_data(as_text=True)
+        self.assertIn('id="duplicates"', text)
+        self.assertIn('та же тема с правкой', text)
+
+
 class SimilarTests(unittest.TestCase):
     """Похожие пакеты подтверждает администратор."""
 

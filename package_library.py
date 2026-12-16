@@ -275,6 +275,91 @@ def theme_title_key(title):
     return normalize_text(title)
 
 
+def package_duplicates(conn, libraryid, data=None):
+    """Повторы тем внутри пакета: одинаковые вопросы или та же тема с правкой.
+
+    Одинаковые темы опознаются по подписи вопросов, темы с исправленным текстом —
+    по общему themeid: в бою и то и другое означает почти один и тот же набор
+    вопросов дважды.
+    """
+    groups = []
+    revision = None
+    try:
+        row = conn.execute(
+            "SELECT MAX(revision) FROM package_themes WHERE libraryid = ?",
+            (libraryid,)).fetchone()
+        revision = row[0] if row is not None else None
+    except sqlite3.Error:
+        revision = None
+    topics = [topic for topic in package_topics(data or {}) if isinstance(topic, dict)]
+    if revision is not None:
+        try:
+            rows = conn.execute(
+                "SELECT position, themeid FROM package_themes "
+                "WHERE libraryid = ? AND revision = ? ORDER BY position",
+                (libraryid, revision)).fetchall()
+        except sqlite3.Error:
+            rows = []
+        by_theme = {}
+        for row in rows:
+            by_theme.setdefault(int(row["themeid"]), []).append(int(row["position"]))
+        for themeid, positions in by_theme.items():
+            if len(positions) < 2:
+                continue
+            signatures = {theme_signature(topics[position])
+                          for position in positions if 0 <= position < len(topics)}
+            groups.append({
+                "themeid": themeid,
+                "positions": positions,
+                "numbers": [position + 1 for position in positions],
+                "title": theme_title(topics[positions[0]]) if topics else "",
+                "titles": [theme_title(topics[position])
+                           if 0 <= position < len(topics) else ""
+                           for position in positions],
+                "exact": len(signatures) <= 1,
+            })
+        if groups:
+            groups.sort(key=lambda group: group["positions"][0])
+            return groups
+    # Идентификаторов ещё нет: показываем хотя бы точные повторы.
+    for group in duplicate_themes(data or {}):
+        groups.append({
+            "themeid": None,
+            "positions": group["positions"],
+            "numbers": group["numbers"],
+            "title": group["title"],
+            "titles": group["titles"],
+            "exact": True,
+        })
+    return groups
+
+
+def duplicate_themes(data):
+    """Темы пакета, которые повторяют друг друга слово в слово.
+
+    Одинаковые вопросы на разных позициях — это одна и та же тема: в базе у
+    них общий themeid, и статистика их не двоит. Но в бою это два одинаковых
+    набора вопросов, поэтому пакету полезно показать их заранее.
+    """
+    topics = [topic for topic in package_topics(data) if isinstance(topic, dict)]
+    positions = {}
+    for position, topic in enumerate(topics):
+        positions.setdefault(theme_signature(topic), []).append(position)
+    groups = []
+    for group in positions.values():
+        if len(group) < 2:
+            continue
+        groups.append({
+            "positions": group,
+            # Для человека позиции считаются с единицы: «позиции 1 и 3».
+            "numbers": [position + 1 for position in group],
+            "title": theme_title(topics[group[0]]),
+            "titles": [theme_title(topics[position]) for position in group],
+        })
+    groups.sort(key=lambda group: group["positions"][0])
+    return groups
+
+
 def load_json(value):
     try:
         data = json.loads(value or "{}")

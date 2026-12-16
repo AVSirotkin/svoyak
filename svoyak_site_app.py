@@ -6791,6 +6791,7 @@ def PackagePage(libraryid):
         # Раскладки на бои: пресеты считаем по действующей ревизии, сохранённые
         # раскладки показываем с названиями тем.
         presets, layouts_view = [], []
+        duplicates = []
         if access["content"]:
             data_json = package_library.current_package_data(conn, libraryid)
             topics = package_library.package_topics(data_json) if data_json else []
@@ -6802,6 +6803,8 @@ def PackagePage(libraryid):
             layouts_view = [
                 dict(layout, view=package_library.layout_parts_view(layout, topics))
                 for layout in package_library.package_layouts(conn, libraryid)]
+            duplicates = package_library.package_duplicates(
+                conn, libraryid, data_json or {})
     finally:
         conn.close()
     return render_template(
@@ -6810,6 +6813,7 @@ def PackagePage(libraryid):
         rejected=rejected, managed=managed, revisions=revisions, rights=rights,
         holders=holders, theme_names=theme_names, grantable=grantable,
         grant_rooms=grant_rooms, presets=presets, layouts=layouts_view,
+        duplicates=duplicates,
         context_room=context_room, roles=package_library.ROLE_TITLES,
         me=user, title="Пакет «%s»" % (entry["name"] if entry else ""),
     )
