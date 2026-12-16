@@ -2406,7 +2406,53 @@ def battle_summary(conn, roomid, gameindex):
     }
 
 
-def replay_candidates(conn, roomid, names, rooms=None):
+def battle_libraryid(conn, roomid, gameindex):
+    """Пакет, из которого разложен бой: карточка в библиотеке, если известна."""
+    packageid = None
+    try:
+        row = conn.execute(
+            "SELECT packageid FROM game_questions WHERE roomid = ? AND gameindex = ?",
+            (roomid, gameindex)).fetchone()
+    except sqlite3.Error:
+        row = None
+    if row is not None and row[0] is not None:
+        try:
+            packageid = int(row[0])
+        except (TypeError, ValueError):
+            packageid = None
+    if packageid is None:
+        payload = protocol_payload(conn, roomid, gameindex)
+        packageid = payload.get("packageid")
+        try:
+            packageid = int(packageid) if packageid not in (None, "") else None
+        except (TypeError, ValueError):
+            packageid = None
+    if packageid is None:
+        return None
+    try:
+        row = conn.execute("SELECT libraryid FROM packages WHERE packageid = ?",
+                           (packageid,)).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None or row[0] is None:
+        return None
+    try:
+        return int(row[0])
+    except (TypeError, ValueError):
+        return None
+
+
+def battle_package_allowed(conn, libraryid, user, roomid):
+    """Можно ли взять этот пакет в бою этой комнаты: права те же, что у «взять»."""
+    if libraryid is None:
+        return True
+    access = package_library.package_access(
+        conn, libraryid, user, roomid,
+        manages=lambda room: can_manage_room(room, user))
+    return bool(access and access["can_take"])
+
+
+def replay_candidates(conn, roomid, names, rooms=None, user=None):
     """Сыгранные бои из указанных комнат, которых не слышал никто из посаженных.
 
     Повторять бой можно, если новые участники его не слышали. Считаем по той
@@ -2447,6 +2493,15 @@ def replay_candidates(conn, roomid, names, rooms=None):
         themes_by_place.setdefault((layout["roomid"], layout["gameindex"]),
                                    layout["themes"])
     target = next_free_seating_game(conn, roomid)
+    # Права на чужой пакет: повтор из соседней комнаты — это тот же пакет в
+    # другом турнире, поэтому спрашиваем то же, что при «взять в комнату».
+    allowed = {}
+
+    def package_allowed(libraryid):
+        if libraryid not in allowed:
+            allowed[libraryid] = battle_package_allowed(conn, libraryid, user, roomid)
+        return allowed[libraryid]
+
     battles = []
     # Свежие бои вперёд: когда комнат много, подсказка показывает недавние.
     for (room, index) in sorted(played, reverse=True):
@@ -2454,6 +2509,8 @@ def replay_candidates(conn, roomid, names, rooms=None):
             continue
         # В своей комнате повторяем только пройденные бои: следующий ещё впереди.
         if room == roomid and index >= target:
+            continue
+        if room != roomid and not package_allowed(battle_libraryid(conn, room, index)):
             continue
         themes = themes_by_place.get((room, index)) or []
         if themes:
@@ -2617,7 +2674,8 @@ def PlanReplays(roomid):
                 part = part.strip()
                 if part.isdigit():
                     rooms.append(int(part))
-        candidates = replay_candidates(conn, roomid, names, rooms or None)
+        candidates = replay_candidates(conn, roomid, names, rooms or None,
+                                       user=current_user())
         target = next_free_seating_game(conn, roomid)
     finally:
         conn.close()
@@ -2759,6 +2817,16 @@ def PlanReplayInsert(roomid):
         name = "Повтор боя %s" % source
         extra = None
         if origin != roomid:
+            # Чужой пакет в новом турнире — это «взять в комнату», и права
+            # на него спрашиваются так же: закрытый пакет не переезжает.
+            libraryid = battle_libraryid(conn, origin, source)
+            if not battle_package_allowed(conn, libraryid, user, roomid):
+                conn.execute("ROLLBACK")
+                return json.dumps({
+                    "status": "error",
+                    "message": "Этот бой разложен из пакета, на который у вас нет "
+                               "прав в этой комнате",
+                }, ensure_ascii=False), 403
             name = "Повтор боя %s комнаты %s" % (source, origin)
             extra = {"replay_room": origin}
         ok, inserted = insert_plan_battle(

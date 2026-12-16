@@ -510,5 +510,97 @@ class MigrationTests(unittest.TestCase):
             revisions)
 
 
+class ReplayRightsTests(RightsBase):
+    """Повтор боя из чужой комнаты: только с правами на её пакет."""
+
+    def setUp(self):
+        super().setUp()
+        self.packageid = self.take(self.holder, self.room1)
+        self.play(self.room1, 1, ['Аня', 'Боря'])
+
+    def take(self, client, roomid):
+        response = client.post(BASE + '/api/packages/library/%d/take' % self.libraryid,
+                               json={'roomid': roomid})
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        conn = db()
+        try:
+            return conn.execute(
+                "SELECT packageid FROM packages WHERE roomid = ? AND libraryid = ?",
+                (roomid, self.libraryid)).fetchone()[0]
+        finally:
+            conn.close()
+
+    def play(self, roomid, gameindex, names):
+        conn = db()
+        try:
+            payload = {"themes": package_data(['Тема А', 'Тема Б'], self.suffix)['topics'],
+                       "package": 'Пакет прав ' + self.suffix}
+            conn.execute(
+                "INSERT OR REPLACE INTO game_questions (roomid, gameindex, packageid, payload, "
+                "updated_at) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)",
+                (roomid, gameindex, self.packageid,
+                 json.dumps(payload, ensure_ascii=False)))
+            for position, name in enumerate(names, 1):
+                conn.execute(
+                    "INSERT INTO results (roomid, gameindex, playerid, name, score, position, "
+                    "points, gamenumber) VALUES (?, ?, NULL, ?, ?, ?, ?, ?)",
+                    (roomid, gameindex, name, 10 * position, float(position), 2.0, gameindex))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def replays(self, client, players='Вова'):
+        response = client.get(BASE + '/api/plan/%d/replays?players=%s&rooms=%d'
+                              % (self.room2, players, self.room1))
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        return json.loads(response.get_data(as_text=True))
+
+    def insert(self, client):
+        return client.post(BASE + '/api/plan/%d/replay' % self.room2,
+                           json={'source': 1, 'room': self.room1})
+
+    def test_private_package_is_not_offered_to_stranger(self):
+        self.assertEqual(self.replays(self.other)['replays'], [])
+
+    def test_private_package_is_offered_to_admin(self):
+        data = self.replays(self.admin)
+        self.assertEqual([(item['room'], item['gameindex']) for item in data['replays']],
+                         [(self.room1, 1)])
+
+    def test_stranger_cannot_insert_foreign_package(self):
+        response = self.insert(self.other)
+        self.assertEqual(response.status_code, 403, response.get_data(as_text=True))
+        self.assertIn('нет прав', json.loads(response.get_data(as_text=True))['message'])
+
+    def test_rights_open_the_replay(self):
+        response = self.grant(self.holder, self.other.userid, 'organizer')
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        data = self.replays(self.other)
+        self.assertEqual([(item['room'], item['gameindex']) for item in data['replays']],
+                         [(self.room1, 1)])
+        response = self.insert(self.other)
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        body = json.loads(response.get_data(as_text=True))
+        conn = db()
+        try:
+            payload = json.loads(conn.execute(
+                "SELECT payload FROM game_questions WHERE roomid = ? AND gameindex = ?",
+                (self.room2, body['gameindex'])).fetchone()["payload"])
+        finally:
+            conn.close()
+        self.assertEqual(payload['replay_room'], self.room1)
+        self.assertEqual([theme['topic'] for theme in payload['themes']],
+                         ['Тема А', 'Тема Б'])
+
+    def test_own_room_replay_needs_no_extra_rights(self):
+        # Свой бой своей комнаты повторять можно всегда: копия пакета в комнате
+        # уже даёт право ведущего.
+        response = self.holder.get(BASE + '/api/plan/%d/replays?players=Вова' % self.room1)
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        data = json.loads(response.get_data(as_text=True))
+        self.assertEqual([(item['room'], item['gameindex']) for item in data['replays']],
+                         [(self.room1, 1)])
+
+
 if __name__ == '__main__':
     unittest.main()
