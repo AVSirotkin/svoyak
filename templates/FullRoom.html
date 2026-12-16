@@ -99,7 +99,14 @@
                  можно сыграть ещё раз — запланированные бои сдвинутся вперёд. -->
             <div id="replayBox" style="display:none;margin-top:8px;padding:6px 8px;
                  border:1px dashed var(--gray-300, #d0d5dd);border-radius:8px;">
-                <div class="small" style="font-weight:600;">Можно повторить</div>
+                <div class="d-flex align-items-center gap-2 flex-wrap">
+                    <span class="small" style="font-weight:600;">Можно повторить</span>
+                    <input id="replayRooms" class="small" type="text" placeholder="комнаты: эта"
+                           title="Где искать сыгранные бои: номера комнат через запятую, all — во всех"
+                           style="width:8rem;padding:2px 6px;border:1px solid var(--gray-300,#d0d5dd);border-radius:6px;"
+                           onchange="scheduleReplaysRefresh()">
+                    <span id="replayRoomsHint" class="small text-muted"></span>
+                </div>
                 <div id="replayList"></div>
             </div>
             <div class="flex gap-8 mt-12">
@@ -1077,6 +1084,9 @@ async function refreshReplays() {
     }
     const params = new URLSearchParams();
     params.set('players', names.join(','));
+    const roomsInput = document.getElementById('replayRooms');
+    const rooms = ((roomsInput && roomsInput.value) || '').trim();
+    if (rooms) params.set('rooms', rooms);
     let data = null;
     try {
         const response = await Offline.fetchWithTimeout(
@@ -1088,12 +1098,29 @@ async function refreshReplays() {
         return;
     }
     const replays = (data && data.replays) || [];
-    if (!data || !data.free_seating || !replays.length) {
+    if (!data || !data.free_seating) {
         box.style.display = 'none';
         list.innerHTML = '';
         return;
     }
     list.innerHTML = '';
+    const hint = document.getElementById('replayRoomsHint');
+    if (hint) {
+        hint.textContent = rooms && data.rooms && data.rooms.length > 1
+            ? 'искали в комнатах: ' + data.rooms.join(', ') : '';
+    }
+    if (!replays.length) {
+        // Пусто тоже полезно: ведущий видит, что повтор искать негде, и может
+        // расширить список комнат прямо здесь.
+        const nothing = document.createElement('div');
+        nothing.className = 'small text-muted';
+        nothing.textContent = rooms
+            ? 'В этих комнатах подходящего боя нет.'
+            : 'Пока нечего повторять.';
+        list.appendChild(nothing);
+        box.style.display = 'block';
+        return;
+    }
     replays.forEach((item) => {
         const row = document.createElement('div');
         row.style.cssText = 'display:flex;align-items:center;gap:8px;' +
@@ -1103,31 +1130,40 @@ async function refreshReplays() {
         const label = item.package
             ? ' («' + item.package + '», тем: ' + item.themes + ')'
             : '';
-        text.textContent = 'Бой ' + item.gameindex +
+        const roomsList = (item.rooms && item.rooms.length) ? item.rooms : [item.room];
+        const where = roomsList.some((room) => Number(room) !== Number(gameState.roomId))
+            ? ' в комнат' + (roomsList.length > 1 ? 'ах ' : 'е ') + roomsList.join(', ')
+            : '';
+        text.textContent = 'Бой ' + item.gameindex + where +
             ' можно повторить: сидящие не слышали его' + label;
         const button = document.createElement('button');
         button.className = 'btn btn-sm btn-outline-primary';
         button.textContent = 'Поставить в этот бой';
-        button.onclick = () => insertReplay(item.gameindex);
+        button.onclick = () => insertReplay(item);
         row.append(text, button);
         list.appendChild(row);
     });
     box.style.display = 'block';
 }
 
-async function insertReplay(source) {
-    const question = 'Поставить бой ' + source + ' в этот бой?\n' +
+async function insertReplay(item) {
+    const source = typeof item === 'number' ? item : Number(item.gameindex);
+    const room = typeof item === 'number' ? null : (Number(item.room) || null);
+    const where = room && room !== Number(gameState.roomId) ? ' из комнаты ' + room : '';
+    const question = 'Поставить бой ' + source + where + ' в этот бой?\n' +
         'Запланированные бои сдвинутся на один вперёд, текущий бой начнётся заново.';
     if (!confirm(question)) return;
     // Сброс отметок и посадку игроков надо довезти до сервера: иначе он
     // увидит старый протокол и откажет в сдвиге.
     await flushBeforePlanChange();
     let data = null;
+    const body = {source: source};
+    if (room && room !== Number(gameState.roomId)) body.room = room;
     try {
         const response = await fetch('/api/plan/' + gameState.roomId + '/replay', {
             method: 'POST',
             headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
-            body: JSON.stringify({source: source})
+            body: JSON.stringify(body)
         });
         data = await response.json().catch(() => ({}));
         if (!response.ok || !data || data.status !== 'ok') {

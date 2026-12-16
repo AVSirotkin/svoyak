@@ -138,35 +138,44 @@ class ReplayBase(unittest.TestCase):
 
     def play(self, gameindex, names, themes):
         """Сыгранный бой: раскладка в плане и результаты."""
+        self.play_in(self.room, gameindex, names, themes)
+
+    def play_in(self, room, gameindex, names, themes, package=None):
+        """Сыгранный бой в любой комнате: темы и результаты."""
         conn = db()
         try:
             payload = {"themes": [self.topics[index] for index in themes],
-                       "package": self.package_name}
+                       "package": package or self.package_name}
             conn.execute(
                 "INSERT OR REPLACE INTO game_questions (roomid, gameindex, packageid, payload, "
                 "updated_at) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)",
-                (self.room, gameindex, self.packageid,
+                (room, gameindex, self.packageid,
                  json.dumps(payload, ensure_ascii=False)))
             for position, name in enumerate(names, 1):
                 conn.execute(
                     "INSERT INTO results (roomid, gameindex, playerid, name, score, position, "
                     "points, gamenumber) VALUES (?, ?, NULL, ?, ?, ?, ?, ?)",
-                    (self.room, gameindex, name, 10 * position, float(position),
+                    (room, gameindex, name, 10 * position, float(position),
                      2.0, gameindex))
             conn.commit()
         finally:
             conn.close()
 
-    def replays(self, names):
+    def replays(self, names, rooms=None):
         query = '?players=' + ','.join(names) if names else ''
+        if rooms:
+            query += ('&' if query else '?') + 'rooms=' + rooms
         response = self.holder.get(
             BASE + '/api/plan/%d/replays%s' % (self.room, query))
         self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
         return json.loads(response.get_data(as_text=True))
 
-    def insert(self, source, client=None):
+    def insert(self, source, client=None, room=None):
+        body = {'source': source}
+        if room is not None:
+            body['room'] = room
         return (client or self.holder).post(
-            BASE + '/api/plan/%d/replay' % self.room, json={'source': source})
+            BASE + '/api/plan/%d/replay' % self.room, json=body)
 
     def stored(self, gameindex):
         conn = db()
@@ -397,6 +406,91 @@ class ReplayInsertTests(ReplayBase):
         response = self.holder.post(
             BASE + '/api/plan/%d/replay' % self.room, json={'source': 'нет'})
         self.assertEqual(response.status_code, 400, response.get_data(as_text=True))
+
+
+class CrossRoomReplayTests(ReplayBase):
+    """Повторы из соседних комнат: бой ищется по всем, где уже играли."""
+
+    def setUp(self):
+        super().setUp()
+        self.room_b = self.new_room(self.holder.userid)
+        # В своей комнате сыгран бой 1, в соседней — бой 5 с другими игроками.
+        self.play(1, ['Аня', 'Боря', 'Вова', 'Гоша'], [0, 1, 2, 3, 4, 5])
+        self.play_in(self.room_b, 5, ['Даша', 'Егор', 'Женя', 'Зина'], [0, 1, 2, 3, 4, 5])
+
+    def test_hint_finds_battle_in_other_room(self):
+        data = self.replays(['Гоша'], rooms=str(self.room_b))
+        self.assertEqual(
+            [(item['room'], item['gameindex']) for item in data['replays']],
+            [(self.room_b, 5)])
+        self.assertEqual(data['replays'][0]['themes'], 6)
+        self.assertEqual(data['replays'][0]['players'],
+                         ['Даша', 'Егор', 'Женя', 'Зина'])
+
+    def test_other_room_battle_is_not_offered_by_default(self):
+        data = self.replays(['Гоша'])
+        self.assertNotIn(self.room_b,
+                         [item['room'] for item in data['replays']])
+
+    def test_player_who_heard_it_in_other_room_gets_nothing(self):
+        data = self.replays(['Даша'], rooms=str(self.room_b))
+        self.assertEqual(data['replays'], [])
+
+    def test_all_rooms_finds_both(self):
+        # Эти двое не играли ни в одной из комнат: оба боя им подходят.
+        data = self.replays(['Игорь', 'Костя'], rooms='all')
+        found = [item for item in data['replays']
+                 if self.room in item['rooms'] or self.room_b in item['rooms']]
+        self.assertEqual(len(found), 1, data['replays'])
+        item = found[0]
+        # Бои одинаковые по темам — одна подсказка, комнаты перечислены рядом.
+        self.assertEqual(sorted(item['rooms']), sorted([self.room, self.room_b]))
+        self.assertIn(item['room'], (self.room, self.room_b))
+        self.assertEqual(len(item['places']), 2)
+        self.assertIn('Даша', item['players'])
+        self.assertIn('Аня', item['players'])
+
+    def test_room_list_instead_of_all(self):
+        data = self.replays(['Игорь', 'Костя'],
+                            rooms='%d,%d' % (self.room, self.room_b))
+        self.assertEqual(len(data['replays']), 1, data['replays'])
+        self.assertEqual(sorted(data['replays'][0]['rooms']),
+                         sorted([self.room, self.room_b]))
+
+    def test_room_list_is_echoed(self):
+        data = self.replays(['Гоша'], rooms='%d,%d' % (self.room, self.room_b))
+        self.assertEqual(sorted(data['rooms']), sorted([self.room, self.room_b]))
+
+    def test_insert_from_other_room_copies_themes(self):
+        self.assign(2, [6, 7, 8, 9, 10, 11])
+        response = self.insert(5, room=self.room_b)
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        body = json.loads(response.get_data(as_text=True))
+        self.assertEqual(body['gameindex'], 2)
+        self.assertEqual(body['room'], self.room_b)
+        self.assertTrue(body['name'].startswith('Повтор боя 5 комнаты %d' % self.room_b))
+        stored = self.stored(2)
+        self.assertEqual(stored['payload']['replay_of'], 5)
+        self.assertEqual(stored['payload']['replay_room'], self.room_b)
+        self.assertEqual([theme['topic'] for theme in stored['payload']['themes']],
+                         self.stored_themes(1))
+
+    def test_own_room_replay_has_no_room_mark(self):
+        self.insert(1)
+        stored = self.stored(2)
+        self.assertEqual(stored['payload']['replay_of'], 1)
+        self.assertNotIn('replay_room', stored['payload'])
+
+    def test_insert_from_other_room_refuses_unplayed(self):
+        response = self.insert(7, room=self.room_b)
+        self.assertEqual(response.status_code, 409, response.get_data(as_text=True))
+        self.assertIn('не сыгран', json.loads(response.get_data(as_text=True))['message'])
+
+    def test_console_has_rooms_field(self):
+        text = self.holder.get(BASE + '/room/%d' % self.room).get_data(as_text=True)
+        self.assertIn('id="replayRooms"', text)
+        self.assertIn('body.room = room', text)
+        self.assertIn("' в комнат'", text)
 
 
 class PlayedBattleTests(ReplayBase):

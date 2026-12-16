@@ -2406,44 +2406,127 @@ def battle_summary(conn, roomid, gameindex):
     }
 
 
-def replay_candidates(conn, roomid, names):
-    """Сыгранные бои, которых не слышал никто из посаженных игроков.
+def replay_candidates(conn, roomid, names, rooms=None):
+    """Сыгранные бои из указанных комнат, которых не слышал никто из посаженных.
 
     Повторять бой можно, если новые участники его не слышали. Считаем по той
     же памяти о прослушанном, что и пометки «⚠» у игроков: точные темы, темы с
     поправленным текстом и темы, опознанные по названиям. Бои, которые ещё не
     сыграны, в подсказку не попадают: их нечего повторять.
+
+    Комнат может быть несколько: на фестивале одни и те же темы играют в
+    разных комнатах, и реванш берут там, где бой уже прошёл. Темы берутся из
+    записанных боёв (протокол, план, раскладка), поэтому пакет в библиотеке
+    не обязателен.
     """
     names = [str(name).strip() for name in (names or []) if str(name).strip()]
     if not names:
         return []
-    heard = package_library.heard_before(conn, roomid, names)
-    heard_places = set()
-    for items in heard.values():
-        for item in items:
-            heard_places.add(item.get("place") or "")
+    wanted = []
+    for value in (rooms or [roomid]):
+        try:
+            value = int(value)
+        except (TypeError, ValueError):
+            continue
+        if value not in wanted:
+            wanted.append(value)
+    if not wanted:
+        wanted = [roomid]
     try:
         played = package_library.played_battles(conn, strict=True)
     except sqlite3.Error:
         played = set()
+    # Раскладки читаем один раз: на большой базе каждый повторный проход по
+    # истории — это заново разобранные планы, протоколы и старые бои.
+    try:
+        layouts = package_library.theme_layouts(conn)
+    except sqlite3.Error:
+        layouts = []
+    themes_by_place = {}
+    for layout in layouts:
+        themes_by_place.setdefault((layout["roomid"], layout["gameindex"]),
+                                   layout["themes"])
     target = next_free_seating_game(conn, roomid)
-    candidates = []
-    for (room, index) in sorted(played):
-        if room != roomid or index >= target:
+    battles = []
+    # Свежие бои вперёд: когда комнат много, подсказка показывает недавние.
+    for (room, index) in sorted(played, reverse=True):
+        if room not in wanted:
             continue
-        if package_library.place_name(roomid, index) in heard_places:
+        # В своей комнате повторяем только пройденные бои: следующий ещё впереди.
+        if room == roomid and index >= target:
             continue
-        summary = battle_summary(conn, roomid, index)
-        if not summary["themes"]:
+        themes = themes_by_place.get((room, index)) or []
+        if themes:
+            battles.append((room, index, themes))
+    if not battles:
+        return []
+    # Один проход по памяти о прослушанном: где эти темы уже слышали. Сравнение
+    # быстрое — по подписи вопросов и по названию темы: подсказка нужна на
+    # каждый бой, а полный перебор похожих тем по всей истории слишком дорог.
+    everything = [theme for _, _, themes in battles for theme in themes]
+    keys = {package_library.theme_title_key(package_library.theme_title(theme))
+            for theme in everything}
+    heard = package_library.heard_by_themes(conn, everything, names,
+                                            exact=True, keys=keys, layouts=layouts)
+    heard_places = {item.get("place") or ""
+                    for items in heard.values() for item in items}
+    by_themes, candidates = {}, []
+    for room, index, themes in battles:
+        if package_library.place_name(room, index) in heard_places:
             continue
-        candidates.append({
+        # Один и тот же бой в разных комнатах — одна подсказка: темы те же,
+        # а комнаты перечислены рядом.
+        key = frozenset(package_library.theme_signature(theme) for theme in themes)
+        entry = by_themes.get(key)
+        if entry is not None:
+            if room not in entry["rooms"]:
+                entry["rooms"].append(room)
+                entry["places"].append(package_library.place_name(room, index))
+                entry["players"].extend(
+                    name for name in battle_players(conn, room, index)
+                    if name not in entry["players"])
+            continue
+        entry = {
+            "room": room,
+            "rooms": [room],
             "gameindex": index,
-            "package": summary["package"],
-            "themes": len(summary["themes"]),
-            "titles": summary["titles"],
-            "players": summary["players"],
-        })
-    return candidates
+            "place": package_library.place_name(room, index),
+            "places": [package_library.place_name(room, index)],
+            "package": battle_package_name(conn, room, index),
+            "themes": len(themes),
+            "titles": [package_library.theme_title(theme) for theme in themes],
+            "players": battle_players(conn, room, index),
+        }
+        by_themes[key] = entry
+        candidates.append(entry)
+    return candidates[:40]
+
+
+def battle_players(conn, roomid, gameindex):
+    """Кто играл в этом бою: по сохранённым результатам."""
+    try:
+        return [row["name"] for row in conn.execute(
+            "SELECT DISTINCT name FROM results WHERE roomid = ? AND gameindex = ? "
+            "AND name <> '' ORDER BY name", (roomid, gameindex))]
+    except sqlite3.Error:
+        return []
+
+
+def battle_package_name(conn, roomid, gameindex):
+    """Название пакета боя: из плана или протокола, без полного разбора истории."""
+    for sql in ("SELECT payload FROM game_questions WHERE roomid = ? AND gameindex = ?",
+                "SELECT payload FROM game_protocols WHERE roomid = ? AND gameindex = ?"):
+        try:
+            row = conn.execute(sql, (roomid, gameindex)).fetchone()
+        except sqlite3.Error:
+            continue
+        if row is None:
+            continue
+        payload = package_library.load_json(row["payload"])
+        name = payload.get("package") if isinstance(payload, dict) else ""
+        if name:
+            return name
+    return ""
 
 
 @app.route('/api/plan/<int:roomid>/heard', subdomain="svoyak", methods=["GET"])
@@ -2506,19 +2589,40 @@ def PlanReplays(roomid):
     Свободная посадка: игроков сажают прямо перед боем, и удачный бой можно
     сыграть ещё раз — другими людьми. Подсказка называет бои, которых никто из
     посаженных не слышал. В сетке такого нет: бои там распределены жеребьёвкой.
+
+    По умолчанию ищем в этой же комнате; rooms=480,481 ищет и в соседних,
+    rooms=all — во всех комнатах, где уже играли. Темы берутся из записанных
+    боёв, поэтому пакет не обязан лежать в библиотеке.
     """
     names = [name.strip() for name in (request.args.get("players") or "").split(",")
              if name.strip()]
+    raw_rooms = (request.args.get("rooms") or "").strip()
     conn = get_db_connection()
     try:
         if build_room_plan(conn, roomid) is not None:
             return json.dumps({"status": "ok", "free_seating": False, "replays": []},
                               ensure_ascii=False)
-        candidates = replay_candidates(conn, roomid, names)
+        rooms = []
+        if raw_rooms.lower() in ("all", "any", "все", "*"):
+            # Все комнаты, где уже играли, — свежие вперёд и не больше полусотни:
+            # на большой базе полный обход слишком дорог для подсказки.
+            try:
+                rooms = [int(row[0]) for row in conn.execute(
+                    "SELECT roomid FROM (SELECT DISTINCT roomid FROM results "
+                    "ORDER BY roomid DESC LIMIT 50) ORDER BY roomid")]
+            except sqlite3.Error:
+                rooms = []
+        elif raw_rooms:
+            for part in raw_rooms.replace(";", ",").replace(" ", ",").split(","):
+                part = part.strip()
+                if part.isdigit():
+                    rooms.append(int(part))
+        candidates = replay_candidates(conn, roomid, names, rooms or None)
         target = next_free_seating_game(conn, roomid)
     finally:
         conn.close()
     return json.dumps({"status": "ok", "free_seating": True, "gameindex": target,
+                       "rooms": rooms or [roomid],
                        "replays": candidates}, ensure_ascii=False)
 
 
@@ -2539,7 +2643,7 @@ def protocol_progress(payload):
 
 def insert_plan_battle(conn, roomid, target, packageid, package_name, themes,
                        indexes=None, layoutid=None, part=None, replay_of=None,
-                       source=None):
+                       source=None, extra=None):
     """Поставить бой в план на номер target, сдвинув запланированное на бой вперёд.
 
     Работает внутри уже открытой транзакции. Возвращает (True, payload) либо
@@ -2580,6 +2684,8 @@ def insert_plan_battle(conn, roomid, target, packageid, package_name, themes,
         payload["replay_of"] = replay_of
     if source is not None:
         payload["source"] = source
+    if isinstance(extra, dict):
+        payload.update(extra)
     conn.execute(
         "INSERT OR REPLACE INTO game_questions (roomid, gameindex, packageid, payload, "
         "updated_at) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)",
@@ -2621,6 +2727,12 @@ def PlanReplayInsert(roomid):
     except (TypeError, ValueError):
         return json.dumps({"status": "error", "message": "Не указан бой для повтора"},
                           ensure_ascii=False), 400
+    origin = data.get("room")
+    try:
+        origin = int(origin) if origin not in (None, "") else roomid
+    except (TypeError, ValueError):
+        return json.dumps({"status": "error", "message": "Неверная комната повтора"},
+                          ensure_ascii=False), 400
     user = current_user()
     conn = get_tx_connection()
     try:
@@ -2631,21 +2743,33 @@ def PlanReplayInsert(roomid):
                                "message": "Повтор боя есть только в свободной посадке"},
                               ensure_ascii=False), 409
         target = next_free_seating_game(conn, roomid)
-        summary = battle_summary(conn, roomid, source)
-        if source >= target or not summary["themes"]:
+        summary = battle_summary(conn, origin, source)
+        # Свой бой — только пройденный; чужой — только сыгранный: у чужой
+        # комнаты «следующего боя» нет, повторять там можно любой сыгранный.
+        if origin == roomid:
+            fresh = source >= target
+        else:
+            fresh = not battle_played(conn, origin, source)
+        if fresh or not summary["themes"]:
             conn.execute("ROLLBACK")
+            where = "" if origin == roomid else " в комнате %s" % origin
             return json.dumps({"status": "error",
-                               "message": "Бой %s ещё не сыгран — повторять нечего"
-                                          % source}, ensure_ascii=False), 409
+                               "message": "Бой %s%s ещё не сыгран — повторять нечего"
+                                          % (source, where)}, ensure_ascii=False), 409
+        name = "Повтор боя %s" % source
+        extra = None
+        if origin != roomid:
+            name = "Повтор боя %s комнаты %s" % (source, origin)
+            extra = {"replay_room": origin}
         ok, inserted = insert_plan_battle(
             conn, roomid, target, summary["packageid"], summary["package"],
-            summary["themes"], replay_of=source)
+            summary["themes"], replay_of=source, extra=extra)
         if not ok:
             conn.execute("ROLLBACK")
             return json.dumps({"status": "error", "message": inserted},
                               ensure_ascii=False), 409
         log_game_events(roomid, "replay inserted",
-                        {"gameindex": target, "source": source,
+                        {"gameindex": target, "source": source, "room": origin,
                          "by": user["name"] if user else None}, conn=conn)
         conn.execute("COMMIT")
     except Exception:
@@ -2660,9 +2784,10 @@ def PlanReplayInsert(roomid):
         "status": "ok",
         "gameindex": target,
         "source": source,
+        "room": origin,
         "package": summary["package"],
         "themes": summary["themes"],
-        "name": "Повтор: " + (summary["package"] or "бой %s" % source),
+        "name": name,
         "shifted": True,
     }, ensure_ascii=False)
 

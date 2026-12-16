@@ -2116,13 +2116,19 @@ def similar_plays(theme, played, skip=()):
     return found
 
 
-def heard_by_themes(conn, themes, names, mode=EXPOSURE_HALL, skip=None):
+def heard_by_themes(conn, themes, names, mode=EXPOSURE_HALL, skip=None,
+                    exact=False, keys=None, layouts=None):
     """Кто из названных игроков уже слышал эти темы и где.
 
     Возвращает {имя: [{topic, place, changed}]}. Мелкие правки текста тему не
     меняют: повторы с исправленным текстом тоже считаются услышанными.
     skip — места (roomid, gameindex), которые считать не надо: сам бой, для
     которого подбираются темы, слышанным не бывает.
+
+    exact — быстрый путь для подсказки о повторах: сравниваем только подпись
+    вопросов и названия тем (keys), без поправок текста. Полный перебор похожих
+    тем по всей истории на большой базе слишком дорог для подсказки на каждый
+    бой, а исправленный текст всё равно опознаётся по названию.
     """
     skip = set(skip or ())
     names = [name for name in (names or []) if name]
@@ -2131,13 +2137,19 @@ def heard_by_themes(conn, themes, names, mode=EXPOSURE_HALL, skip=None):
         return {}
     wanted = set(names)
     signatures = {theme_signature(theme) for theme in themes}
-    prepared = [(theme, question_texts_of(theme), frozenset(theme_vocabulary(theme)))
-                for theme in themes]
+    keys = {key for key in (keys or ()) if key}
+    prepared = [] if exact and keys else [
+        (theme, question_texts_of(theme), frozenset(theme_vocabulary(theme)))
+        for theme in themes]
 
     def close_to(theme):
         """Та же тема или та же тема с поправленным текстом."""
         if theme_signature(theme) in signatures:
             return True
+        if keys and theme_title_key(theme_title(theme)) in keys:
+            return True
+        if exact:
+            return False
         texts = question_texts_of(theme)
         words = frozenset(theme_vocabulary(theme))
         for other, other_texts, other_words in prepared:
@@ -2173,7 +2185,7 @@ def heard_by_themes(conn, themes, names, mode=EXPOSURE_HALL, skip=None):
             finished[roomid] = games
         return gameindex in finished[roomid]
 
-    for layout in theme_layouts(conn):
+    for layout in (layouts if layouts is not None else theme_layouts(conn)):
         if not is_finished(layout["roomid"], layout["gameindex"]):
             continue
         if (layout["roomid"], layout["gameindex"]) in skip:
