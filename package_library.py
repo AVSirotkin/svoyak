@@ -2170,16 +2170,45 @@ def place_name(roomid, gameindex):
     return "комната %s, бой %s" % (roomid, gameindex)
 
 
-def played_themes(conn):
+def finished_rooms(conn):
+    """Комнаты, которые уже завершены: их планы больше не предупреждение."""
+    if not has_table(conn, "activerooms"):
+        return set()
+    try:
+        rows = conn.execute(
+            "SELECT roomid FROM activerooms WHERE finished IS NOT NULL AND finished != 0"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return set()
+    result = set()
+    for row in rows:
+        try:
+            result.add(int(row[0]))
+        except (TypeError, ValueError):
+            continue
+    return result
+
+
+def played_themes(conn, include_planned=False):
     """Все темы, которые игрались: где, какая тема и с какой подписью.
 
     Темы старых боёв тоже приходят с вопросами: бой сначала целиком привязан
     к пакету по названиям тем, и только потом его темы считаются темами этого
     пакета. by_title отмечает, что сама запись боя вопросов не сохранила.
+
+    include_planned добавляет бои, где темы только разложены: такой бой может
+    ещё состояться, поэтому о нём предупреждают отдельно, а не выдают его за
+    сыгранный. Планы завершённых комнат не берём вовсе: не сыграли — и
+    предупреждать не о чем.
     """
+    played = played_battles(conn, strict=True)
+    closed = finished_rooms(conn) if include_planned else set()
     items = []
-    # Только состоявшиеся бои: заготовка следующего боя не делает темы сыгранными.
     for layout in played_layouts(conn):
+        key = (layout["roomid"], layout["gameindex"])
+        planned = key not in played
+        if planned and (not include_planned or layout["roomid"] in closed):
+            continue
         by_title = layout["source"] == "log"
         for theme in layout["themes"]:
             signature = theme_signature(theme)
@@ -2190,6 +2219,8 @@ def played_themes(conn):
                 "roomid": layout["roomid"],
                 "gameindex": layout["gameindex"],
                 "source": layout["source"],
+                # Бой только разложен: темы в нём ещё не читали.
+                "planned": planned,
                 "by_title": by_title,
                 "theme": theme,
                 "title": theme_title(theme),
@@ -2382,12 +2413,16 @@ def heard_before(conn, roomid, names, mode=EXPOSURE_HALL, skip=None):
 def theme_use_by_index(conn, data, libraryid=None, played=None):
     """Где игралась каждая тема пакета — по порядку тем в пакете.
 
-    Для каждой темы два яруса совпадений: точные повторы (те же вопросы) и
-    похожие темы с поправленным текстом. by_title отмечает те места, где сам
-    бой вопросов не сохранил и опознан по набору названий тем.
+    Для каждой темы три яруса: точные повторы (те же вопросы), похожие темы с
+    поправленным текстом и бои, где тема только разложена. by_title отмечает те
+    места, где сам бой вопросов не сохранил и опознан по набору названий тем.
+    Разложенная тема — ещё не сыгранная: её показываем отдельно и не путаем с
+    повтором, потому что тот же бой может пройти и в другой площадке комнаты.
     """
     if played is None:
-        played = played_themes(conn)
+        played = played_themes(conn, include_planned=True)
+    # Похожие темы ищем только среди сыгранных: разложенная тема ещё не звучала.
+    played_items = [item for item in played if not item.get("planned")]
     usage = {}
     for item in played:
         if item.get("signature"):
@@ -2397,13 +2432,19 @@ def theme_use_by_index(conn, data, libraryid=None, played=None):
         signature = theme_signature(theme)
         exact = []
         by_title = []
+        planned = []
         for item in (usage.get(signature) or []) if signature else []:
+            if item.get("planned"):
+                if item["place"] not in planned:
+                    planned.append(item["place"])
+                continue
             if item["place"] not in exact:
                 exact.append(item["place"])
                 if item.get("by_title"):
                     by_title.append(item["place"])
-        similar = similar_plays(theme, played, skip=exact)
-        result.append({"exact": exact, "similar": similar, "by_title": by_title})
+        similar = similar_plays(theme, played_items, skip=exact) if played_items else []
+        result.append({"exact": exact, "similar": similar, "by_title": by_title,
+                       "planned": planned})
     return result
 
 

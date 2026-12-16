@@ -1580,6 +1580,17 @@
             border-color: #ffc107;
         }
 
+        /* Тема только разложена в другой бой: предупреждение, а не повтор. */
+        .theme-list-item.planned {
+            border-left-color: #0d6efd;
+            background: #eef6ff;
+        }
+
+        .theme-list-item.planned .tli-num {
+            color: #084298;
+            border-color: #9ec5fe;
+        }
+
         /* Посаженный игрок слышал темы этого боя. */
         .player_input.knows-theme {
             background: #fff8e1;
@@ -1602,6 +1613,12 @@
         .score-table .theme-block.theme-played {
             color: #8a6d00;
             background: #fff8e1;
+        }
+
+        .score-table .block-separator td.theme-planned,
+        .score-table .theme-block.theme-planned {
+            color: #084298;
+            background: #eef6ff;
         }
 
         .theme-list-item .tli-num {

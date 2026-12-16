@@ -809,10 +809,22 @@ function themeUseText(entry) {
     return parts.join('; ');
 }
 
+// Тема разложена в бой, который ещё не играли: это предупреждение, а не повтор.
+function themePlannedText(entry) {
+    if (!entry) return '';
+    return (entry.planned || []).join('; ');
+}
+
 function themeIsPlayed(block) {
     const key = themeKey(block);
     const entry = key ? battleThemeUse[key] : null;
     return Boolean(entry && ((entry.exact || []).length || (entry.similar || []).length));
+}
+
+function themeIsPlanned(block) {
+    const key = themeKey(block);
+    const entry = key ? battleThemeUse[key] : null;
+    return Boolean(entry && (entry.planned || []).length && !themeIsPlayed(block));
 }
 
 function playerHeard(name) {
@@ -2237,7 +2249,9 @@ function renderThemesList() {
         // Тема уже игралась где-то: ведущий видит это до того, как возьмёт её в бой.
         const useEntry = battleThemeUse[currentPackageLocalId + ':' + idx];
         const playedPlaces = themeUseText(useEntry);
+        const plannedPlaces = themePlannedText(useEntry);
         if (playedPlaces) item.classList.add('played');
+        else if (plannedPlaces) item.classList.add('planned');
 
         const questionsCount = (topic.questions || []).length;
         const statusParts = [];
@@ -2245,7 +2259,12 @@ function renderThemesList() {
         if (isUsed) statusParts.push('✅ использована');
         if (isCurrent) statusParts.push('🎯 текущий бой');
         if (posInActive >= 0) statusParts.push(`позиция в активных: ${posInActive + 1}`);
-        if (playedPlaces) statusParts.push('🔁 уже игралась: ' + playedPlaces);
+        if (playedPlaces) {
+            statusParts.push('🔁 уже игралась: ' + playedPlaces);
+        }
+        if (plannedPlaces) {
+            statusParts.push('⚠️ Внимание, бой запланирован в: ' + plannedPlaces);
+        }
 
         item.innerHTML = `
             <span class="tli-num">#${idx + 1}</span>
@@ -2480,6 +2499,14 @@ function renderVerticalTable() {
                     const places = themeUseText(battleThemeUse[themeKey(block)]);
                     td.title = (td.title ? td.title + '. ' : '') +
                         'Тема уже игралась: ' + places;
+                } else if (themeIsPlanned(block)) {
+                    td.classList.add('theme-planned');
+                    td.textContent += ' ⚠️';
+                }
+                const plannedPlaces = themePlannedText(battleThemeUse[themeKey(block)]);
+                if (plannedPlaces) {
+                    td.title = (td.title ? td.title + '. ' : '') +
+                        'Внимание, бой запланирован в: ' + plannedPlaces;
                 }
                 sep.appendChild(td);
                 tableBody.appendChild(sep);
@@ -2547,6 +2574,14 @@ function renderHorizontalTable() {
             th.textContent += ' 🔁';
             const places = themeUseText(battleThemeUse[themeKey(block)]);
             th.title = (th.title ? th.title + '. ' : '') + 'Тема уже игралась: ' + places;
+        } else if (themeIsPlanned(block)) {
+            th.classList.add('theme-planned');
+            th.textContent += ' ⚠️';
+        }
+        const plannedPlaces = themePlannedText(battleThemeUse[themeKey(block)]);
+        if (plannedPlaces) {
+            th.title = (th.title ? th.title + '. ' : '') +
+                'Внимание, бой запланирован в: ' + plannedPlaces;
         }
         themeRow.appendChild(th);
     });

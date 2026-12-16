@@ -12,6 +12,8 @@
     .theme-item { display: block; margin-bottom: .2rem; }
     /* Тема уже игралась: подсвечиваем строку, чтобы её не взяли случайно. */
     .theme-item.played { background: #fff8e1; border-radius: .3rem; padding: .1rem .3rem; }
+    /* Тема только разложена в другой бой: это не повтор, а предупреждение. */
+    .theme-item.planned { background: #eef6ff; border-radius: .3rem; padding: .1rem .3rem; }
 </style>
 
 <div class="d-flex justify-content-between align-items-start mb-3">
@@ -315,6 +317,8 @@
             // Бои, чья запись сохранила только названия тем: тема опознана
             // по вопросам пакета, но сам бой размечен не был.
             const named = entry.by_title || [];
+            // Тема разложена в бой, который ещё не играли: это не повтор.
+            const planned = entry.planned || [];
             let mark = '';
             if (places.length) {
                 const how = named.length === places.length
@@ -323,6 +327,11 @@
                 mark += `<span class="badge bg-warning text-dark ms-1"
                                 title="уже игралась: ${places.join('; ')}">уже игралась</span>
                          <span class="text-muted small">${places.join('; ')}${how}</span>`;
+            }
+            if (planned.length) {
+                mark += `<span class="badge bg-info text-dark ms-1"
+                                title="бои ещё не сыграны">Внимание, бой запланирован в</span>
+                         <span class="text-muted small">${planned.join('; ')}</span>`;
             }
             if (near.length) {
                 const where = near.map((item) => {
@@ -344,7 +353,7 @@
             }
             lastStage = stage || lastStage;
             return `${group}
-            <label class="theme-item${places.length || near.length ? ' played' : ''}">
+            <label class="theme-item${places.length || near.length ? ' played' : (planned.length ? ' planned' : '')}">
                 <input class="form-check-input me-2 theme-check" type="checkbox" value="${index}"
                        ${chosen.has(topic.topic) || chosenIndexes.has(index) ? 'checked' : ''}>
                 <span class="text-muted">#${index + 1}</span>
@@ -741,6 +750,7 @@
             const usage = THEME_USE[select.value] || [];
             const repeated = [];
             const near = [];
+            const planned = [];
             themes.forEach((index) => {
                 const entry = usage[index] || {};
                 const topic = topics[index];
@@ -754,6 +764,9 @@
                         : 'совпало ' + item.matched + ' из ' + item.total;
                     near.push(name + ' — ' + item.place + ' (' + how + ')');
                 });
+                (entry.planned || []).forEach((place) => {
+                    planned.push(name + ' — ' + place);
+                });
             });
             let question = '';
             if (repeated.length) {
@@ -762,6 +775,12 @@
             if (near.length) {
                 question += 'Похожие темы уже игрались (текст вопросов поправлен):\n' +
                             near.join('\n') + '\n\n';
+            }
+            if (planned.length) {
+                question += 'Внимание, эти темы уже разложены в другие бои:\n' +
+                            planned.join('\n') +
+                            '\n\nЭто предупреждение, а не запрет: тот же бой может ' +
+                            'пройти в другой площадке комнаты.\n\n';
             }
             if (question) {
                 question += 'Всё равно поставить их в этот бой?';

@@ -2252,7 +2252,7 @@ def PlanQuestionsPage(roomid):
         try:
             package_library.ensure_library(conn)
             conn.commit()
-            played = package_library.played_themes(conn)
+            played = package_library.played_themes(conn, include_planned=True)
             for package in packages:
                 if not package.get("libraryid"):
                     continue

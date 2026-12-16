@@ -111,6 +111,11 @@ class LibraryGroupingTests(unittest.TestCase):
                 (roomid, gameindex, packageid,
                  json.dumps({"themes": [{"topic": "Кино", "questions": [
                      {"text": "вопрос по теме Кино"}]}]}, ensure_ascii=False)))
+            # Бой сыгран: без результата раскладка осталась бы только планом.
+            self.conn.execute(
+                "INSERT INTO results (roomid, gameindex, playerid, name, score, "
+                "position, points, gamenumber) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (roomid, gameindex, None, 'Игрок', 0, 1, 1, 1))
         libraryid = self.conn.execute(
             "SELECT libraryid FROM packages WHERE packageid = ?", (first,)).fetchone()[0]
         places = package_library.theme_use_by_index(self.conn, data)
@@ -682,6 +687,10 @@ class ThemeIdentityTests(unittest.TestCase):
             "INSERT INTO game_questions (roomid, gameindex, packageid, payload) VALUES (?, ?, ?, ?)",
             (9601, 1, other, json.dumps({"themes": [self._theme("Поехали", [
                 "вопрос про Гагарина"])]}, ensure_ascii=False)))
+        self.conn.execute(
+            "INSERT INTO results (roomid, gameindex, playerid, name, score, position, "
+            "points, gamenumber) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (9601, 1, None, 'Игрок', 0, 1, 1, 1))
         places = package_library.theme_use_by_index(self.conn, data)
         self.assertEqual(places[0]["exact"], ["комната 9601, бой 1"])
         self.assertEqual(places[1]["exact"], ["комната 9601, бой 1"])
@@ -772,6 +781,10 @@ class FuzzyThemeTests(unittest.TestCase):
             "INSERT INTO game_questions (roomid, gameindex, packageid, payload) "
             "VALUES (?, ?, ?, ?)",
             (9701, 2, packageid, json.dumps({"themes": [edited]}, ensure_ascii=False)))
+        self.conn.execute(
+            "INSERT INTO results (roomid, gameindex, playerid, name, score, position, "
+            "points, gamenumber) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (9701, 2, None, 'Игрок', 0, 1, 1, 1))
         data = json.loads(self.conn.execute(
             "SELECT data FROM packages WHERE packageid = ?", (packageid,)).fetchone()[0])
         places = package_library.theme_use_by_index(self.conn, data)
@@ -822,6 +835,10 @@ class QuestionsPageTests(unittest.TestCase):
             "INSERT INTO game_questions (roomid, gameindex, packageid, payload) "
             "VALUES (?, ?, ?, ?)",
             (9500, 3, packageid, json.dumps({"themes": [played]}, ensure_ascii=False)))
+        conn.execute(
+            "INSERT INTO results (roomid, gameindex, playerid, name, score, position, "
+            "points, gamenumber) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (9500, 3, None, 'Игрок', 0, 1, 1, 1))
         conn.commit()
         conn.close()
 
@@ -835,7 +852,9 @@ class QuestionsPageTests(unittest.TestCase):
         # Первая тема («Кино») игралась, у второй («Музыка») пусто.
         self.assertEqual(package_use[0]["exact"], ["комната 9500, бой 3"])
         self.assertEqual(package_use[0]["similar"], [])
-        self.assertEqual(package_use[1], {"exact": [], "similar": [], "by_title": []})
+        self.assertEqual(package_use[0]["planned"], [])
+        self.assertEqual(package_use[1], {"exact": [], "similar": [], "by_title": [],
+                                          "planned": []})
 
     def test_free_seating_room_gets_layout_page(self):
         # Комната 2030 — свободная посадка: сетки нет, бои идут по порядку.
@@ -930,11 +949,14 @@ class ConsoleLayoutTests(unittest.TestCase):
         conn.close()
         return packageid, data, theme
 
-    def test_console_layout_counts_as_played(self):
+    def test_console_layout_is_planned_until_result(self):
+        # Пульт разложил тему, но бой ещё не сыгран: это предупреждение, а не
+        # повтор. Сыгранным он становится, когда появился результат.
         packageid, data, theme = self._layout()
         conn = db()
         places = package_library.theme_use_by_index(conn, data)
-        self.assertEqual(places[0]["exact"], ["комната 9801, бой 1"])
+        self.assertEqual(places[0]["exact"], [])
+        self.assertEqual(places[0]["planned"], ["комната 9801, бой 1"])
         libraryid = conn.execute("SELECT libraryid FROM packages WHERE packageid = ?",
                                  (packageid,)).fetchone()[0]
         # В историю бой попадает, когда сыгран: у раскладки из пульта появился результат.
@@ -943,6 +965,9 @@ class ConsoleLayoutTests(unittest.TestCase):
             "points, gamenumber) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (self.ROOM, 1, None, 'Игрок', 100, 1, 1, 1))
         conn.commit()
+        places = package_library.theme_use_by_index(conn, data)
+        self.assertEqual(places[0]["exact"], ["комната 9801, бой 1"])
+        self.assertEqual(places[0]["planned"], [])
         usage = package_library.library_usage(conn, libraryid)
         conn.close()
         self.assertEqual(len(usage), 1)
@@ -1018,6 +1043,10 @@ class ConsoleLayoutTests(unittest.TestCase):
         log_row(conn, self.OTHER, "Sat Nov 14 20:30:00 2026", "save game result",
                 gameindex=1, scores=[])
         conn.execute(
+            "INSERT INTO results (roomid, gameindex, playerid, name, score, position, "
+            "points, gamenumber) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (self.OTHER, 1, 1, self.LISTENER, 0, 1, 1, 1))
+        conn.execute(
             "INSERT INTO game_questions (roomid, gameindex, packageid, payload) "
             "VALUES (?, ?, ?, ?)",
             (self.OTHER, 1, other_package,
@@ -1079,7 +1108,10 @@ class ConsoleLayoutTests(unittest.TestCase):
         # Пометки по всем темам пакета: первая игралась, вторая — нет.
         self.assertIn("комната 9802, бой 1", body["themes"]["0"]["exact"])
         self.assertEqual(body["themes"]["0"]["similar"], [])
-        self.assertEqual(body["themes"]["1"], {"exact": [], "similar": [], "by_title": []})
+        # В самой комнате бой только разложен: это предупреждение, не повтор.
+        self.assertEqual(body["themes"]["0"]["planned"], ["комната 9801, бой 1"])
+        self.assertEqual(body["themes"]["1"], {"exact": [], "similar": [], "by_title": [],
+                                               "planned": []})
         # Игрок уже добавлен в комнату, поэтому проверяется без явного списка.
         self.assertEqual([item["topic"] for item in body["players"][self.LISTENER]],
                          ["Стенд"])
@@ -1258,6 +1290,61 @@ class LegacyLogTests(unittest.TestCase):
         self.assertEqual(places[0]["by_title"], [])
         self.assertEqual(package_library.library_usage(self.conn, self._libraryid(packageid)),
                          [])
+
+    def test_planned_battle_is_not_a_repeat(self):
+        # Тема разложена в бой, который ещё не играли: это предупреждение, а не
+        # повтор. Тот же бой может пройти и в другой площадке комнаты.
+        _, data = self._package(self.THEMES)
+        themes = list(package_library.package_topics(data))
+        roomid = self.ROOM + 2
+        add_room(self.conn, roomid)
+        self.conn.execute(
+            "INSERT INTO game_questions (roomid, gameindex, packageid, payload) "
+            "VALUES (?, ?, ?, ?)",
+            (roomid, 1, None,
+             json.dumps({"themes": themes[:2]}, ensure_ascii=False)))
+
+        places = package_library.theme_use_by_index(self.conn, data)
+        self.assertEqual(places[0]["exact"], [])
+        self.assertEqual(places[0]["similar"], [])
+        self.assertEqual(places[0]["planned"], ["комната %s, бой 1" % roomid])
+        # Сыгранной тема от этого не становится.
+        usage = package_library.theme_usage(self.conn)
+        self.assertNotIn("комната %s, бой 1" % roomid,
+                         usage.get(package_library.theme_signature(themes[0]),
+                                   {}).get("places", []))
+
+        # Комнату закрыли, бой так и не сыграли — предупреждать не о чем.
+        self.conn.execute("UPDATE activerooms SET finished = 1 WHERE roomid = ?",
+                          (roomid,))
+        package_library.reset_caches()
+        places = package_library.theme_use_by_index(self.conn, data)
+        self.assertEqual(places[0]["planned"], [])
+        self.assertEqual(places[0]["exact"], [])
+
+    def test_played_battle_stays_a_repeat_next_to_planned(self):
+        # Один бой сыгран, другой только разложен: у темы видны оба случая,
+        # и повтор считается по-прежнему по сыгранному.
+        self._old_game(self.ROOM, 1, self.THEMES)
+        _, data = self._package(self.THEMES)
+        themes = list(package_library.package_topics(data))
+        roomid = self.ROOM + 3
+        add_room(self.conn, roomid)
+        self.conn.execute(
+            "INSERT INTO game_questions (roomid, gameindex, packageid, payload) "
+            "VALUES (?, ?, ?, ?)",
+            (roomid, 1, None,
+             json.dumps({"themes": themes[:2]}, ensure_ascii=False)))
+
+        places = package_library.theme_use_by_index(self.conn, data)
+        self.assertEqual(places[0]["exact"], ["комната %s, бой 1" % self.ROOM])
+        self.assertEqual(places[0]["planned"], ["комната %s, бой 1" % roomid])
+        self.assertIn("комната %s, бой 1" % self.ROOM,
+                      package_library.theme_usage(self.conn)[
+                          package_library.theme_signature(themes[0])]["places"])
+        self.assertNotIn("комната %s, бой 1" % roomid,
+                         package_library.theme_usage(self.conn)[
+                             package_library.theme_signature(themes[0])]["places"])
 
     def test_other_package_of_the_room_does_not_get_the_game(self):
         # В комнате лежало два пакета, играли второй — первый не должен получить бой.
